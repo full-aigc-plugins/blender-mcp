@@ -26,7 +26,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(initial.output_root, str(self.root / "blender/design-outputs"))
         self.assertEqual(initial.asset_root, str(self.root / "blender/assets"))
         self.assertEqual(list(self.root.iterdir()), [])
-        self.path.write_text(json.dumps(self.data))
+        self.path.write_text(json.dumps(self.data), encoding="utf-8")
         saved = settings.load(self.path, default_output_root=self.root / "ignored")
         self.assertEqual(vars(saved), self.data)
         with patch.object(settings.os, "replace", side_effect=AssertionError):
@@ -37,21 +37,21 @@ class SettingsTests(unittest.TestCase):
                 ("output_root", "relative"), ("output_root", self.root.anchor), ("asset_root", "../assets"),
                 ("execution_mode", "other"), ("asset_strategy", []), ("allow_proxies", "true"))]]:
             with self.subTest(value=value):
-                self.path.write_text(value)
+                self.path.write_text(value, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     settings.load(self.path)
-                self.assertEqual(self.path.read_text(), value)
+                self.assertEqual(self.path.read_text(encoding="utf-8"), value)
 
     def test_atomic_failure_preserves_prior_and_removes_partial_file(self):
-        self.path.write_text(json.dumps(self.data))
+        self.path.write_text(json.dumps(self.data), encoding="utf-8")
         saved = settings.ExecutionSettings(**{**self.data, "asset_root": ""})
         with patch.object(settings.os, "replace", side_effect=OSError):
             with self.assertRaises(OSError):
                 saved.save(self.path)
-        self.assertEqual(json.loads(self.path.read_text()), self.data)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), self.data)
         self.assertEqual(list(self.root.iterdir()), [self.path])
         saved.save(self.path)
-        self.assertEqual(json.loads(self.path.read_text()), vars(saved))
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), vars(saved))
 
     def test_frontend_lifecycle(self):
         bpy = Mock()
@@ -63,7 +63,7 @@ class SettingsTests(unittest.TestCase):
         prefs = SimpleNamespace(auto_start_local=True)
         bpy.app.timers.is_registered.return_value = False
         bpy.ops.partme_blender.start_connector.return_value = {"FINISHED"}
-        self.path.write_text(json.dumps(self.data))
+        self.path.write_text(json.dumps(self.data), encoding="utf-8")
         name = "addon.partme_blender_mcp.panel"
         with patch.dict(sys.modules, {"bpy": bpy}):
             panel = importlib.import_module(name)
@@ -103,7 +103,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertIsNone(panel._auto_start_tick())
                 self.assertTrue(panel._startup_error)
                 bpy.ops.partme_blender.start_connector.assert_not_called()
-                self.path.write_text(json.dumps(self.data))
+                self.path.write_text(json.dumps(self.data), encoding="utf-8")
                 panel.schedule_auto_start()
                 self.assertIsNone(panel._auto_start_tick())
                 self.assertIsNone(panel._auto_start_tick())

@@ -37,10 +37,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(probe.call_count, 1)
 
     def test_desktop_mac_and_installer_candidates_without_path(self):
-        with patch.object(sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.root):
-            paths = {str(path) for source, path in env.candidates("vtest")}
-        self.assertIn("/usr/local/bin/python3.13", paths)
-        self.assertIn(str(self.root / "Library/Application Support/PartMe/BlenderMCP/vtest/venv/bin/python"), paths)
+        with patch.object(sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.root), \
+                patch.object(env, "os", SimpleNamespace(name="posix", environ=os.environ)):
+            paths = set(env.candidates("vtest"))
+        self.assertIn(("system", Path("/usr/local/bin/python3.13")), paths)
+        self.assertIn(("installer", self.root / "Library/Application Support/PartMe/BlenderMCP/vtest/venv/bin/python"),
+                      paths)
 
     def test_read_only_errors_and_manual_override(self):
         with patch.object(env.subprocess, "run") as run:
