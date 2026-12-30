@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_remote():
-    spec = importlib.util.spec_from_file_location("partme_remote", ROOT / "addon/partme_blender_mcp/remote.py")
+    spec = importlib.util.spec_from_file_location("addon.partme_blender_mcp.remote", ROOT / "addon/partme_blender_mcp/remote.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -88,6 +88,23 @@ class RemoteListenerManagerTests(unittest.TestCase):
         self.manager.stop(preferences, "streamable-http")
         self.assertEqual(self.manager.snapshot(preferences, "streamable-http")["state"], "stopping")
         self.assertTrue(self.manager.snapshot(preferences, "sse")["running"])
+
+    def test_both_transports_use_effective_entry_after_cache_removal(self):
+        import os
+        env = self.remote.environment
+        root = Path(self.remote.tempfile.gettempdir())
+        old = root / ".codex/plugins/cache/full-aigc-plugins/blender-design/0.14.1/scripts/blender_mcp_server.py"
+        prefs = _preferences(mcp_entrypoint=str(old), mcp_python=str(env.venv_python(root / "runtime/0.4.2/venv")))
+        with patch.object(Path, "home", return_value=root), patch.object(env, "probe", return_value="ready"), \
+                patch.dict(os.environ, {"PARTME_BLENDER_MCP_CACHE": str(root),
+                                        "PARTME_BLENDER_MCP_PYTHON": sys.executable,
+                                        "PARTME_BLENDER_MCP_ENTRYPOINT": ""}):
+            for transport in ("streamable-http", "sse"):
+                command = self.manager._command(prefs, transport)[0]
+                self.assertEqual(command[:3], [sys.executable, "-m", "partme_blender_mcp"])
+            os.environ["PARTME_BLENDER_MCP_ENTRYPOINT"] = __file__
+            self.assertEqual(self.manager._command(prefs, "sse")[0][1], __file__)
+            self.assertEqual(prefs.mcp_entrypoint, str(old))
 
     def test_listener_targets_its_own_blender_session(self):
         self.manager.start(_preferences(), "streamable-http", descriptor_path=Path("/tmp/own-session.json"))

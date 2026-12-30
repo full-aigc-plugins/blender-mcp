@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-version="0.7.0-rc.2"
+version="0.7.0-rc.3"
 dry_run="false"
 case "${1:-}" in
   --version) printf 'PartMe Blender MCP installer %s\n' "$version"; exit 0 ;;

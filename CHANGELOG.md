@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.3] - 2026-12-30
+
+### Added
+
+- Detect and reuse compatible MCP Python environments in Blender. Repair missing
+  dependencies on demand in a private environment.
+- Restore saved execution directories and policies at startup and start the local
+  connector when enabled.
+
+### Fixed
+
+- Fall back to an available interpreter and the bundled entry point when managed
+  paths expire. Preserve user preferences and report invalid custom paths.
+- Allow the first viewport render and queued status requests to finish within the
+  Blender main-thread timeout.
+
 ## [0.7.0-rc.2] - 2026-09-21
 
 ### Added

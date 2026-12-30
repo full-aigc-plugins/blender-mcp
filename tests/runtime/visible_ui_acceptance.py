@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 
 arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
@@ -43,7 +44,11 @@ preferences.polypizza_api_key = "visible-acceptance-key"
 scene = bpy.context.scene
 scene.partme_blender_output_root = tempfile.mkdtemp(prefix="partme-ui-output-")
 scene.partme_blender_asset_root = tempfile.mkdtemp(prefix="partme-ui-assets-")
-bpy.ops.partme_blender.start_connector()
+# 启动成功会保存设置，验收目录不得写回真实用户配置。
+with tempfile.TemporaryDirectory(prefix="pbm-config-") as config, patch.dict(os.environ, {"BLENDER_USER_CONFIG": config}):
+    assert Path(bpy.utils.user_resource("CONFIG")).resolve() == Path(config).resolve()
+    bpy.ops.partme_blender.start_connector()
+    assert (Path(config) / "partme_blender_mcp_settings.json").is_file()
 bpy.ops.partme_blender.refresh_providers()
 bpy.context.window_manager.partme_blender_ui_tab = "WORK"
 

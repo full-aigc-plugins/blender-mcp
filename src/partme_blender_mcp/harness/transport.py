@@ -165,7 +165,10 @@ class JsonLineServer:
                 connection.close()
 
 
-def send_request(endpoint: Endpoint, token: str, payload: dict, *, timeout: float = 5.0) -> dict:
+def send_request(endpoint: Endpoint, token: str, payload: dict, *, timeout: float | None = None) -> dict:
+    # 主线程允许等待 30 秒。首次渲染编译着色器时，套接字不能提前丢弃图像。
+    wait_for_render = timeout is None and payload.get("command") in {"scene.screenshot", "session.status"}
+    timeout = 5.0 if timeout is None else timeout
     envelope = json.dumps({"token": token, "payload": payload}, separators=(",", ":")).encode("utf-8") + b"\n"
     if endpoint.kind == "tcp":
         sock = socket.create_connection(endpoint.address, timeout=timeout)
@@ -185,6 +188,8 @@ def send_request(endpoint: Endpoint, token: str, payload: dict, *, timeout: floa
         raise ValueError(f"unknown transport kind: {endpoint.kind}")
     try:
         sock.sendall(envelope)
+        if wait_for_render:
+            sock.settimeout(35.0)
         chunks = []
         while True:
             chunk = sock.recv(65536)

@@ -53,5 +53,26 @@ class SocketPathTests(unittest.TestCase):
         self.assertEqual(choose_endpoint("linux", session_id="s-1", runtime_dir="/tmp").kind, "tcp")
 
 
+class PreviewDeadlineTest(unittest.TestCase):
+    def test_screenshot_and_concurrent_status_wait_for_the_blender_thread(self):
+        from unittest.mock import patch
+        from partme_blender_mcp.harness.transport import Endpoint, send_request
+        with patch('socket.create_connection') as dial:
+            channel = dial.return_value
+            channel.recv.return_value = b'{}\n'
+            endpoint = Endpoint('tcp', ('127.0.0.1', 1))
+            send_request(endpoint, 'local', {'command': 'scene.inspect'})
+            channel.settimeout.assert_not_called()
+            send_request(endpoint, 'local', {'command': 'scene.screenshot'})
+            dial.assert_called_with(endpoint.address, timeout=5.0)
+            channel.settimeout.assert_called_once_with(35.0)
+            send_request(endpoint, 'local', {'command': 'scene.screenshot'}, timeout=2)
+            dial.assert_called_with(endpoint.address, timeout=2)
+            self.assertEqual(channel.settimeout.call_count, 1)
+            send_request(endpoint, "local", {"command": "session.status"})
+            self.assertEqual(channel.settimeout.call_count, 2)
+            dial.assert_called_with(endpoint.address, timeout=5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

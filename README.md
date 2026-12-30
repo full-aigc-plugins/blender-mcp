@@ -71,7 +71,7 @@ execution, snapshots, rollback, manual takeover, and verified exports.
 |:---|:---|
 | Product | PartMe Blender MCP |
 | MCP server ID | `partme_blender` |
-| Version | `0.7.0-rc.2` release candidate |
+| Version | `0.7.0-rc.3` release candidate |
 | MCP protocol | `2025-06-18` |
 | Harness compatibility | `codex-blender/v1` |
 | Blender | 4.2–5.2, only as verified per matrix |
@@ -110,11 +110,11 @@ Download Blender from the [official website](https://www.blender.org/download/) 
 
 ### 2. Download the release
 
-Download from [v0.7.0-rc.2](https://github.com/full-aigc-plugins/blender-mcp/releases/tag/v0.7.0-rc.2):
+Download from [v0.7.0-rc.3](https://github.com/full-aigc-plugins/blender-mcp/releases/tag/v0.7.0-rc.3):
 
 ```text
-partme-blender-mcp-addon-0.7.0-rc.2.zip
-partme-blender-mcp-runtime-0.7.0-rc.2.zip
+partme-blender-mcp-addon-0.7.0-rc.3.zip
+partme-blender-mcp-runtime-0.7.0-rc.3.zip
 SHA256SUMS.txt
 ```
 
@@ -127,7 +127,7 @@ For the simplest path, download the platform bundle, extract it, and run
 The platform bundles are also valid Python projects, so an accidental pip install now works.
 
 ```bash
-python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.2.zip
+python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.3.zip
 python -m partme_blender_mcp --help
 ```
 
@@ -135,12 +135,30 @@ python -m partme_blender_mcp --help
 
 1. Blender → **Edit → Preferences → Add-ons**.
 2. Top-right menu → **Install from Disk…**.
-3. Select `partme-blender-mcp-addon-0.7.0-rc.2.zip` without extracting it.
+3. Select `partme-blender-mcp-addon-0.7.0-rc.3.zip` without extracting it.
 4. Enable **PartMe Blender MCP**.
 5. Return to 3D View, press `N`, open **PartMe MCP**.
 6. Choose approved directories and click **Start MCP Server**.
 
 ![Install from Disk](docs/assets/reference/blender-install-from-disk.png)
+
+#### Automatic detection and repair
+
+The release Add-on now includes the same environment controls as Blender Design.
+
+Leave MCP Python blank in **PartMe MCP → Access**. The Add-on checks the plugin cache, the platform installer and common system locations, then shows the source and versions. Valid manual settings take priority. **Recheck** performs a read-only probe. Standalone use supports official SDK 1.x or `>=2.2,<3` when the actual runtime imports succeed.
+
+If the SDK is missing, select **Repair**. When no environment can be reused, it downloads dependencies into a private virtual environment, verifies them and then switches to it. System and Blender Python installations remain unchanged. If Python 3.11–3.13 is missing, install a supported version and recheck.
+
+Local stdio works with both remote listeners off. Configure authentication before individually enabling Streamable HTTP or SSE.
+
+#### Settings and local startup
+
+The source build and Blender Design companion save the output and asset directories, execution mode, asset strategy and proxy setting in `partme_blender_mcp_settings.json` under Blender's user configuration directory. Keep this file during upgrades. It is updated after a successful settings change or local start. It contains no credentials or session grants. Invalid settings suspend automatic startup and leave the original file intact.
+
+A normal foreground launch starts local MCP after a short delay. Standalone defaults are `~/blender/design-outputs` and `~/blender/assets`. Turn off local startup under **Preferences → Add-ons → PartMe Blender MCP** to restore settings without connecting. Background sessions and existing `.blend` files require an explicit start. Revocation cancels pending startup. HTTP and SSE retain their separate switches.
+
+If a versioned managed Python or plugin entry point disappears, the Add-on rechecks available environments and can use its bundled entry point. It preserves saved paths and reports missing custom paths.
 
 ### 5. Configure a client
 
@@ -258,7 +276,7 @@ installs as one package from either archive. See [CONTRIBUTING.md](CONTRIBUTING.
 
 ## Compatibility and migration
 
-`0.7.0-rc.2` is the current release candidate. The Harness keeps `codex-blender/v1` temporarily for differential migration from `codex-blender-plugin`; all public identity, MCP server ID, and Add-on surfaces use PartMe. Untested clients remain `DOCUMENTED_NOT_RUN`.
+`0.7.0-rc.3` is the current release candidate. The Harness keeps `codex-blender/v1` temporarily for differential migration from `codex-blender-plugin`; all public identity, MCP server ID, and Add-on surfaces use PartMe. Untested clients remain `DOCUMENTED_NOT_RUN`.
 
 ## Deep documentation
 

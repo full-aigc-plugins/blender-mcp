@@ -11,6 +11,14 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from . import mcp_environment as environment
+if __package__ == "addon.partme_blender_mcp":  # 打包前，Harness 仅保存在 src 目录
+    from src.partme_blender_mcp.harness.version import __version__
+else:
+    from .harness.version import __version__
+
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+
 
 _TRANSPORTS = {"streamable-http", "sse"}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -29,6 +37,20 @@ def _port_open(host: str, port: int) -> bool:
         return False
 
 
+def _configured_paths(preferences):
+    """根据当前磁盘状态选择运行路径，不改动 Blender 保存的用户偏好。"""
+    python, entry = preferences.mcp_python, preferences.mcp_entrypoint
+    if python and environment.stale_managed_python(Path(python).expanduser()):
+        python = ""
+    if entry and environment.stale_managed_entrypoint(Path(entry).expanduser()):
+        entry = ""
+    if not entry:
+        candidate = Path(os.environ.get("PARTME_BLENDER_MCP_ENTRYPOINT", "")).expanduser()
+        if candidate.is_absolute() and candidate.is_file():
+            entry = str(candidate)
+    return python, entry
+
+
 class RemoteListenerManager:
     """Own HTTP and SSE as separate child processes so either can stop alone."""
 
@@ -36,14 +58,23 @@ class RemoteListenerManager:
         self._process_factory = process_factory
         self._clock = clock
         self._entries = {}
+        self.selected_python = ""
+        self.python_source = ""
+        self.python_version = self.sdk_version = ""
+        self._repair = None
+        self._selection = None
         self._stdio = {"state": "unknown", "statusText": "未探测", "message": ""}
 
     def _command(self, preferences, transport: str) -> tuple[list[str], dict, Path, Path]:
         self.validate(preferences, transport)
-        python = Path(preferences.mcp_python or "").expanduser()
+        configured, entry = _configured_paths(preferences)
+        if not configured or self._selection is not None:
+            self.ensure_ready(preferences)
+            configured = self.selected_python
+        python = Path(configured).expanduser()
         if not python.is_file():
-            raise ValueError("请先在远程设置中选择安装了官方 MCP SDK 的 Python")
-        entrypoint = Path(preferences.mcp_entrypoint).expanduser() if preferences.mcp_entrypoint else None
+            raise ValueError(environment.MESSAGES["missing_python"])
+        entrypoint = Path(entry).expanduser() if entry else None
         if entrypoint is not None and not entrypoint.is_file():
             raise ValueError("MCP 服务入口不存在")
         command = [str(python)]
@@ -66,11 +97,9 @@ class RemoteListenerManager:
         if preferences.tls_certfile and preferences.tls_keyfile:
             command += ["--tls-certfile", bpy_path(preferences.tls_certfile),
                         "--tls-keyfile", bpy_path(preferences.tls_keyfile)]
-        env = dict(os.environ)
+        env = environment.child_env(_PACKAGE_ROOT)
         if preferences.remote_token:
             env["PARTME_BLENDER_REMOTE_TOKEN"] = preferences.remote_token
-        package_parent = str(Path(__file__).resolve().parents[1])
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_parent, env.get("PYTHONPATH")]))
         log = Path(tempfile.gettempdir()) / "partme-blender" / f"remote-{transport}.log"
         status = Path(tempfile.gettempdir()) / "partme-blender" / f"remote-{transport}.json"
         command += ["--status-file", str(status)]
@@ -233,33 +262,71 @@ class RemoteListenerManager:
             "pid": entry["process"].pid if entry and _alive(entry["process"]) else None,
         }
 
-    def probe_stdio(self, preferences) -> dict:
-        try:
-            python = Path(preferences.mcp_python or "").expanduser()
-            if not python.is_file():
-                raise ValueError("未配置 MCP Python")
-            env = dict(os.environ)
-            package_parent = str(Path(__file__).resolve().parents[1])
-            env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_parent, env.get("PYTHONPATH")]))
-            result = subprocess.run(
-                [str(python), "-c", "import mcp, partme_blender_mcp; print('ready')"],
-                # A newly installed venv may spend several seconds warming the
-                # official SDK's import caches.  Keep the probe bounded, but do
-                # not turn that one-time cold start into a false "unavailable".
-                env=env, capture_output=True, text=True, timeout=8, check=False,
-            )
-            if result.returncode:
-                details = (result.stderr or result.stdout or "").strip()
-                if "No module named 'mcp'" in details or 'No module named "mcp"' in details:
-                    raise ValueError("官方 MCP SDK 未安装；请在远程设置中选择已安装 SDK 的 MCP Python")
-                if "No module named 'partme_blender_mcp'" in details or 'No module named "partme_blender_mcp"' in details:
-                    raise ValueError("PartMe MCP 运行时未安装；请安装发布包或重新选择 MCP Python")
-                last_line = next((line.strip() for line in reversed(details.splitlines()) if line.strip()), "")
-                raise ValueError("MCP Python 探测失败" + (f"：{last_line[:160]}" if last_line else ""))
-            self._stdio = {"state": "ready", "statusText": "已就绪", "message": ""}
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            self._stdio = {"state": "unavailable", "statusText": "不可用", "message": str(exc)}
-        return dict(self._stdio)
+    def _status(self, code):
+        ready = code == "ready"
+        self._stdio = {"state": "ready" if ready else "unavailable",
+                       "statusText": "已就绪" if ready else "不可用", "message": environment.MESSAGES[code]}
+        return self.stdio_snapshot()
+
+    def ensure_ready(self, preferences):
+        settings = _configured_paths(preferences)
+        if self._selection != settings or not Path(self.selected_python).is_file():
+            self.probe_stdio(preferences)
+        if self._stdio["state"] != "ready":
+            raise ValueError(self._stdio["message"])
+
+    def probe_stdio(self, preferences, *, repair=False, allow_install=False) -> dict:
+        if self._repair is not None:
+            return self.stdio_snapshot()
+        self.selected_python = self.python_source = ""
+        self.python_version = self.sdk_version = ""
+        self._selection = None
+        preferred, entry = _configured_paths(preferences)
+        missing_entry = entry and not Path(entry).expanduser().is_file()
+        if missing_entry and not repair:
+            return self._status("missing_entrypoint")
+        result = environment.discover(__version__, _PACKAGE_ROOT,
+                                      preferred=preferred, fallback=repair)
+        if result["state"] == "ready":
+            self.selected_python = result["python"]
+            self.python_source = result["source"]
+            self.python_version = result.get("pythonVersion", "")
+            self.sdk_version = result.get("sdkVersion", "")
+            if repair:
+                # 只有替代环境通过探测后才移除失效的覆盖，不把自动选择固化为配置。
+                if preferred and result["source"] != "manual":
+                    preferences.mcp_python = ""
+                if missing_entry:
+                    preferences.mcp_entrypoint = ""
+            self._selection = _configured_paths(preferences)
+        elif repair and allow_install and result.get("base"):
+            try:
+                self._repair = subprocess.Popen(
+                    [result["base"], "-I", "-B", environment.__file__, __version__],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=environment.child_env(_PACKAGE_ROOT))
+            except OSError:
+                return self._status("install_failed")
+            self._stdio = {"state": "repairing", "statusText": "修复中", "message": "正在准备独立运行环境"}
+            return self.stdio_snapshot()
+        return self._status(result["code"])
+
+    def begin_repair(self, preferences):
+        return self.probe_stdio(preferences, repair=True, allow_install=True)
+
+    def poll_repair(self, preferences):
+        if self._repair is None:
+            return None
+        code = self._repair.poll()
+        if code is None:
+            return 0.5
+        self._repair = None
+        if code:
+            self._status("install_failed")
+        else:
+            # 重新探测已安装的解释器，禁止在失败时自动开始下一轮安装。
+            self.probe_stdio(preferences, repair=True, allow_install=False)
+        return None
 
     def stdio_snapshot(self) -> dict:
         return dict(self._stdio)

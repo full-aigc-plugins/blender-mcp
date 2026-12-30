@@ -70,7 +70,7 @@ PartMe Blender MCP 把 MCP 官方 SDK 的 `stdio`、Streamable HTTP 和兼容性
 |:---|:---|
 | 产品 | PartMe Blender MCP |
 | MCP Server ID | `partme_blender` |
-| 当前版本 | `0.7.0-rc.2` 候选版 |
+| 当前版本 | `0.7.0-rc.3` 候选版 |
 | MCP 协议 | `2025-06-18` |
 | Harness 兼容协议 | `codex-blender/v1` |
 | Blender | 4.2–5.2，按真实验证矩阵声明 |
@@ -109,11 +109,11 @@ PartMe Blender MCP 把 MCP 官方 SDK 的 `stdio`、Streamable HTTP 和兼容性
 
 ### 2. 下载 Release
 
-从 [v0.7.0-rc.2](https://github.com/full-aigc-plugins/blender-mcp/releases/tag/v0.7.0-rc.2) 下载：
+从 [v0.7.0-rc.3](https://github.com/full-aigc-plugins/blender-mcp/releases/tag/v0.7.0-rc.3) 下载：
 
 ```text
-partme-blender-mcp-addon-0.7.0-rc.2.zip
-partme-blender-mcp-runtime-0.7.0-rc.2.zip
+partme-blender-mcp-addon-0.7.0-rc.3.zip
+partme-blender-mcp-runtime-0.7.0-rc.3.zip
 SHA256SUMS.txt
 ```
 
@@ -129,7 +129,7 @@ SHA256SUMS.txt
 也可以直接用 pip 安装 Runtime 或平台包：
 
 ```bash
-python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.2.zip
+python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.3.zip
 python -m partme_blender_mcp --help
 ```
 
@@ -137,12 +137,30 @@ python -m partme_blender_mcp --help
 
 1. Blender → **Edit → Preferences → Add-ons**。
 2. 右上角菜单 → **从磁盘安装…**。
-3. 选择 `partme-blender-mcp-addon-0.7.0-rc.2.zip`，不要解压。
+3. 选择 `partme-blender-mcp-addon-0.7.0-rc.3.zip`，不要解压。
 4. 启用 **PartMe Blender MCP**。
 5. 回到 3D View，按 `N`，打开 **PartMe MCP**。
 6. 选择授权目录，点击 **Start MCP Server**。
 
 ![From Disk](docs/assets/reference/blender-install-from-disk.png)
+
+#### 自动检测与一键修复
+
+本版 Add-on 与 Blender Design 配套包都支持自动检测和一键修复。
+
+在 **PartMe MCP → 接入** 将 MCP Python 留空。Add-on 会检查插件缓存、平台安装器及系统常见位置，显示来源和版本。有效手动配置优先。**重新检测** 只读，不下载依赖。独立使用时可复用通过实际导入检查的官方 SDK 1.x 或 2.2 至 3.0 之前的版本。
+
+若提示缺少 SDK，点击 **一键修复**。找不到可复用的环境时，修复会联网将依赖安装到用户专用虚拟环境，验证通过后才启用。不会向系统或 Blender 内置 Python 安装依赖。未发现 Python 3.11–3.13 时，先安装其中一个版本并重新检测。
+
+本地 stdio 无需打开远程监听。使用 Streamable HTTP 或 SSE 时，先配置鉴权，再按需开启对应服务。
+
+#### 升级后恢复执行设置
+
+源码构建和 Blender Design 配套包会在 **执行设置 → 保存并应用** 或本地服务启动成功后，将输出目录、素材目录、执行模式、素材策略和代理模型选项保存到 Blender 用户配置目录的 `partme_blender_mcp_settings.json`。升级时保留该文件。它不包含凭证或会话授权。配置损坏时自动启动会暂停，请按制作页提示检查原文件。
+
+直接打开 Blender 时，本地 MCP 默认延迟启动。首次使用的目录是 `~/blender/design-outputs` 和 `~/blender/assets`。可在 **偏好设置 → 插件 → PartMe Blender MCP → Blender 启动时开启本地 MCP** 关闭自动启动。后台运行、直接打开已有 `.blend` 或撤销会话后需要手动启动。HTTP 与 SSE 仍由各自的开关控制。
+
+旧版托管 Python 环境或设计插件入口被清理后，检测和监听会跳过失效的版本路径，重新查找可用环境或使用内置入口。原偏好保持不变。缺失的自定义路径仍会提示修正。
 
 ### 5. 配置客户端
 
@@ -240,7 +258,7 @@ blender-mcp/
 
 ## 兼容与迁移
 
-`0.7.0-rc.2` 是当前候选版本。Harness 暂时保留 `codex-blender/v1`，使现有 `codex-blender-plugin` 能进行差分迁移；新公共身份、MCP Server ID 和 Add-on 均使用 PartMe。未经验证的客户端保持 `DOCUMENTED_NOT_RUN`。
+`0.7.0-rc.3` 是当前候选版本。Harness 暂时保留 `codex-blender/v1`，使现有 `codex-blender-plugin` 能进行差分迁移；新公共身份、MCP Server ID 和 Add-on 均使用 PartMe。未经验证的客户端保持 `DOCUMENTED_NOT_RUN`。
 
 ## 深入文档
 

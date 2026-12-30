@@ -106,9 +106,11 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(addon_modules, [
             "__init__.py",
             "compat_io.py",
+            "execution_settings.py",
             "hunyuan_capabilities.py",
             "hunyuan_sdk.py",
             "hyper3d_auth.py",
+            "mcp_environment.py",
             "panel.py",
             "provider_engine.py",
             "remote.py",

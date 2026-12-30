@@ -3,15 +3,13 @@
 import json
 import os
 import secrets
-import shutil
 import subprocess
-import sys
 import unicodedata
 from pathlib import Path
 
 import bpy
 
-from . import runtime
+from . import execution_settings, runtime
 
 
 _EXECUTION_MODES = [
@@ -137,23 +135,97 @@ def _status_icon_value(state: str) -> int:
     return _status_previews[palette_state].icon_id
 
 
-def _default_mcp_python():
-    explicit = os.environ.get("PARTME_BLENDER_MCP_PYTHON")
-    if explicit:
-        return explicit
+_startup_request = None
+_startup_error = ""
+
+
+def _settings_path():
+    folder = bpy.utils.user_resource("CONFIG", create=True)
+    if not folder:
+        raise OSError("Blender 用户配置目录不可用")
+    return Path(folder) / execution_settings.FILENAME
+
+
+def _execution_settings(output, assets, mode, strategy, allow_proxies):
+    return execution_settings.ExecutionSettings(
+        bpy.path.abspath(output) if output else "", bpy.path.abspath(assets) if assets else "",
+        mode, strategy, allow_proxies,
+    )
+
+
+def _save_settings(operator, settings):
+    global _startup_error
     try:
-        from .harness.version import __version__
-        if sys.platform == "darwin":
-            installed = Path.home() / "Library/Application Support/PartMe/BlenderMCP" / __version__ / "venv/bin/python"
-        elif os.name == "nt":
-            installed = Path(os.environ.get("LOCALAPPDATA", "")) / "PartMe/BlenderMCP" / __version__ / "venv/Scripts/python.exe"
-        else:
-            installed = Path.home() / ".local/share/PartMe/BlenderMCP" / __version__ / "venv/bin/python"
-        if installed.is_file():
-            return str(installed)
-    except Exception:
-        pass
-    return shutil.which("python3") or ""
+        settings.save(_settings_path())
+    except (OSError, ValueError) as exc:
+        operator.report({"WARNING"}, f"本次设置已生效，但无法保存：{exc}")
+        return False
+    _startup_error = ""
+    return True
+
+
+def restore_execution_settings(context, *, default_output_root=None):
+    saved = execution_settings.load(_settings_path(), default_output_root=default_output_root)
+    for name, value in vars(saved).items():
+        setattr(context.scene, "partme_blender_" + name, value)
+
+
+def schedule_auto_start(*, launcher=None, default_output_root=None):
+    """插件拉起和独立启动共享一次定时器，打开文件时由 Blender 自动取消。"""
+    global _startup_request
+    if bpy.app.background:
+        return
+    _startup_request = (launcher, default_output_root, 8)
+    if not bpy.app.timers.is_registered(_auto_start_tick):
+        bpy.app.timers.register(_auto_start_tick, first_interval=2.5)
+
+
+def _auto_start_tick():
+    global _startup_request, _startup_error
+    if _startup_request is None:
+        return None
+    launcher, default_output_root, remaining = _startup_request
+    _startup_request = None
+    if bpy.app.background or bpy.data.filepath or runtime.is_running():
+        return None
+    preferences = _addon_preferences(bpy.context)
+    if bpy.context.scene is None or preferences is None:
+        if remaining > 1:
+            _startup_request = (launcher, default_output_root, remaining - 1)
+            return 2.0
+        _startup_error = "场景尚未就绪，请手动启动"
+        return None
+    try:
+        restore_execution_settings(bpy.context, default_output_root=default_output_root)
+        if preferences.auto_start_local:
+            result = (launcher or bpy.ops.partme_blender.start_connector)()
+            if "FINISHED" not in result:
+                _startup_error = "请检查执行设置后手动启动"
+    except (OSError, ValueError, RuntimeError) as exc:
+        _startup_error = f"自动启动失败：{exc}"
+    return None
+
+
+def _detect_mcp_environment():
+    from .remote import manager
+    preferences = _addon_preferences(bpy.context)
+    if preferences is not None:
+        manager().probe_stdio(preferences)
+    return None
+
+
+def _poll_mcp_repair():
+    from .remote import manager
+    preferences = _addon_preferences(bpy.context)
+    if preferences is None:
+        return None
+    interval = manager().poll_repair(preferences)
+    if interval is None:
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    return interval
 
 
 def _poll_remote_listeners():
@@ -174,6 +246,7 @@ def _auto_start_remote(context):
         ("sse", preferences.remote_auto_start_sse),
     ):
         if enabled and not manager().snapshot(preferences, transport)["running"]:
+            manager().ensure_ready(preferences)
             manager().start(preferences, transport, descriptor_path=runtime.current().descriptor_path)
     if any((preferences.remote_auto_start_http, preferences.remote_auto_start_sse)):
         if not bpy.app.timers.is_registered(_poll_remote_listeners):
@@ -373,8 +446,8 @@ class PARTMEBLENDER_Preferences(bpy.types.AddonPreferences):
         update=_update_polypizza_key,
     )
     mcp_python: bpy.props.StringProperty(
-        name="MCP Python", subtype="FILE_PATH", default=_default_mcp_python(),
-        description="安装了 partme-blender-mcp 与官方 MCP Python SDK 的外部 Python",
+        name="MCP Python", subtype="FILE_PATH", default="",
+        description="留空自动检测，手动配置时优先使用指定的外部 Python 3.11 至 3.13",
     )
     mcp_entrypoint: bpy.props.StringProperty(
         name="服务入口", subtype="FILE_PATH", default=os.environ.get("PARTME_BLENDER_MCP_ENTRYPOINT", ""),
@@ -394,6 +467,7 @@ class PARTMEBLENDER_Preferences(bpy.types.AddonPreferences):
     )
     tls_certfile: bpy.props.StringProperty(name="TLS 证书", subtype="FILE_PATH")
     tls_keyfile: bpy.props.StringProperty(name="TLS 私钥", subtype="FILE_PATH")
+    auto_start_local: bpy.props.BoolProperty(name="Blender 启动时开启本地 MCP", default=True)
     remote_auto_start_http: bpy.props.BoolProperty(name="Blender 启动时开启 HTTP", default=False)
     remote_auto_start_sse: bpy.props.BoolProperty(name="Blender 启动时开启 SSE", default=False)
 
@@ -407,6 +481,8 @@ class PARTMEBLENDER_Preferences(bpy.types.AddonPreferences):
         layout.separator()
         layout.label(text="MCP 接入", icon="NETWORK_DRIVE")
         box = layout.box()
+        box.prop(self, "auto_start_local")
+        box.label(text="留空自动检测已有环境，手动路径优先")
         box.prop(self, "mcp_python")
         box.prop(self, "mcp_entrypoint")
         box.prop(self, "remote_host")
@@ -436,30 +512,30 @@ class PARTMEBLENDER_OT_start(bpy.types.Operator):
     bl_label = "启动 MCP 服务"
 
     def execute(self, context):
-        output_root = bpy.path.abspath(context.scene.partme_blender_output_root or "")
-        if not output_root:
-            self.report({"ERROR"}, "请先在执行设置中选择授权输出目录")
-            return {"CANCELLED"}
-        root = Path(output_root).resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        asset_root = bpy.path.abspath(context.scene.partme_blender_asset_root or "")
-        asset_roots = [Path(asset_root).resolve()] if asset_root else []
-        from .harness.execution_policy import ExecutionPolicy
-        policy = ExecutionPolicy.from_dict({
-            "mode": context.scene.partme_blender_execution_mode,
-            "approvedOutputRoot": str(root),
-            "allowDesignedProxies": context.scene.partme_blender_allow_proxies,
-            "assetStrategy": context.scene.partme_blender_asset_strategy,
-        })
+        global _startup_request
+        _startup_request = None
+        if runtime.is_running():
+            return {"FINISHED"}
+        scene = context.scene
         try:
+            settings = _execution_settings(
+                scene.partme_blender_output_root, scene.partme_blender_asset_root,
+                scene.partme_blender_execution_mode, scene.partme_blender_asset_strategy, scene.partme_blender_allow_proxies,
+            )
+            root, asset_roots = settings.prepare_directories()
+            policy = settings.policy()
             handle = runtime.start(
                 bpy, approved_output_root=root, approved_asset_roots=asset_roots, execution_policy=policy,
             )
             _apply_provider_preferences(context)
-            _auto_start_remote(context)
         except Exception as exc:
             self.report({"ERROR"}, f"PartMe Blender MCP 启动失败：{exc}")
             return {"CANCELLED"}
+        _save_settings(self, settings)
+        try:
+            _auto_start_remote(context)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({"WARNING"}, f"本地 MCP 已启动，远程监听失败：{exc}")
         self.report({"INFO"}, f"PartMe Blender MCP 已启动：{handle.descriptor_path}")
         return {"FINISHED"}
 
@@ -469,6 +545,8 @@ class PARTMEBLENDER_OT_revoke(bpy.types.Operator):
     bl_label = "撤销会话"
 
     def execute(self, _context):
+        global _startup_request
+        _startup_request = None
         runtime.stop()
         self.report({"INFO"}, "PartMe Blender MCP 会话已撤销")
         return {"FINISHED"}
@@ -1099,22 +1177,12 @@ class PARTMEBLENDER_OT_execution_settings(bpy.types.Operator):
             layout.prop(self, name, text="")
 
     def execute(self, context):
-        output_root = bpy.path.abspath(self.output_root or "")
-        if not output_root:
-            self.report({"ERROR"}, "输出目录不能为空")
-            return {"CANCELLED"}
-        root = Path(output_root).resolve()
-        asset_root = bpy.path.abspath(self.asset_root or "")
-        asset_roots = [Path(asset_root).resolve()] if asset_root else []
-        from .harness.execution_policy import ExecutionPolicy
+        global _startup_request
         try:
-            policy = ExecutionPolicy.from_dict({
-                "mode": self.execution_mode,
-                "approvedOutputRoot": str(root),
-                "allowDesignedProxies": context.scene.partme_blender_allow_proxies,
-                "assetStrategy": self.asset_strategy,
-            })
-            root.mkdir(parents=True, exist_ok=True)
+            settings = _execution_settings(self.output_root, self.asset_root, self.execution_mode,
+                                           self.asset_strategy, context.scene.partme_blender_allow_proxies)
+            root, asset_roots = settings.prepare_directories()
+            policy = settings.policy()
             handle = runtime.current()
             if handle is not None:
                 handle.reconfigure(
@@ -1131,7 +1199,9 @@ class PARTMEBLENDER_OT_execution_settings(bpy.types.Operator):
         scene.partme_blender_asset_root = self.asset_root
         scene.partme_blender_execution_mode = self.execution_mode
         scene.partme_blender_asset_strategy = self.asset_strategy
-        self.report({"INFO"}, "执行设置已保存并应用" if handle is not None else "执行设置已保存")
+        _startup_request = None
+        if _save_settings(self, settings):
+            self.report({"INFO"}, "执行设置已保存并应用" if handle is not None else "执行设置已保存")
         return {"FINISHED"}
 
 
@@ -1261,6 +1331,25 @@ class PARTMEBLENDER_OT_refresh_access(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class PARTMEBLENDER_OT_repair_environment(bpy.types.Operator):
+    bl_idname = "partme_blender.repair_environment"
+    bl_label = "一键修复"
+    bl_description = "优先复用已有环境，必要时联网安装官方 SDK 到独立目录，不修改系统 Python"
+
+    def execute(self, context):
+        from .remote import manager
+        preferences = _addon_preferences(context)
+        if preferences is None:
+            self.report({"ERROR"}, "无法读取 Add-on 设置")
+            return {"CANCELLED"}
+        status = manager().begin_repair(preferences)
+        if status["state"] == "repairing" and not bpy.app.timers.is_registered(_poll_mcp_repair):
+            bpy.app.timers.register(_poll_mcp_repair, first_interval=0.5, persistent=True)
+        self.report({"WARNING" if status["state"] == "unavailable" else "INFO"},
+                    status["message"] or status["statusText"])
+        return {"FINISHED"}
+
+
 class PARTMEBLENDER_OT_toggle_remote(bpy.types.Operator):
     bl_idname = "partme_blender.toggle_remote"
     bl_label = "启动或停止远程 MCP"
@@ -1280,6 +1369,7 @@ class PARTMEBLENDER_OT_toggle_remote(bpy.types.Operator):
             return {"CANCELLED"}
         try:
             if self.enabled:
+                manager().ensure_ready(preferences)
                 manager().start(preferences, self.transport, descriptor_path=runtime.current().descriptor_path)
             else:
                 manager().stop(preferences, self.transport)
@@ -1465,6 +1555,8 @@ def _draw_view_shortcuts(layout):
 
 def _draw_work_tab(layout, context, handle):
     if handle is None:
+        if _startup_error:
+            layout.label(text=_startup_error, icon="ERROR")
         layout.label(text="启动本地服务后显示制作会话", icon="INFO")
         layout.operator(PARTMEBLENDER_OT_start.bl_idname, text="启动 MCP 服务", icon="PLAY")
         return
@@ -1571,15 +1663,27 @@ def _draw_access_tab(layout, context, running):
     row = box.row(align=True)
     row.scale_y = 1.3
     row.label(text="stdio", icon="CONSOLE")
-    row.label(text="已就绪" if ready else "不可用",
+    row.label(text="已就绪" if ready else ("服务未启动" if stdio["state"] == "ready" else stdio["statusText"]),
               icon_value=_status_icon_value("ready" if ready else "disabled"))
-    if not ready:
-        message = stdio["message"] or ("请先启动 Blender 服务" if not running else "点击顶部刷新状态探测 SDK")
-        if "官方 MCP SDK" in message:
-            box.label(text="未安装官方 MCP SDK", icon="ERROR")
-            box.operator(PARTMEBLENDER_OT_remote_settings.bl_idname, text="配置 MCP Python", icon="PREFERENCES")
-        else:
-            _wrapped_label(box, context, message, icon="INFO")
+    if manager().selected_python:
+        source = {"manual": "手动配置", "plugin": "设计插件", "installer": "独立安装器",
+                  "repair": "专用环境", "environment": "环境变量"}.get(manager().python_source, "系统环境")
+        expanded = context.window_manager.partme_environment_details
+        box.prop(context.window_manager, "partme_environment_details",
+                 text=source + " · Python " + manager().python_version,
+                 emboss=False, icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
+        if expanded:
+            box.label(text="MCP SDK " + manager().sdk_version)
+            _wrapped_label(box, context, manager().selected_python)
+    if stdio["message"]:
+        _wrapped_label(box, context, stdio["message"], icon="INFO")
+    controls = box.row(align=True)
+    controls.enabled = stdio["state"] != "repairing"
+    controls.operator(PARTMEBLENDER_OT_refresh_access.bl_idname,
+                      text="自动检测" if stdio["state"] == "unknown" else "重新检测", icon="FILE_REFRESH")
+    controls.operator(PARTMEBLENDER_OT_repair_environment.bl_idname, icon="TOOL_SETTINGS")
+    if stdio["state"] == "unavailable":
+        box.operator(PARTMEBLENDER_OT_remote_settings.bl_idname, text="配置 MCP Python", icon="PREFERENCES")
     layout.separator()
     layout.label(text="远程 MCP", icon="NETWORK_DRIVE")
     if preferences is None:
@@ -1710,6 +1814,7 @@ CLASSES = (
     PARTMEBLENDER_OT_copy_remote_token,
     PARTMEBLENDER_OT_switch_tab,
     PARTMEBLENDER_OT_refresh_access,
+    PARTMEBLENDER_OT_repair_environment,
     PARTMEBLENDER_OT_toggle_remote,
     PARTMEBLENDER_OT_copy_remote_address,
     PARTMEBLENDER_OT_copy_session_id,
@@ -1739,11 +1844,15 @@ def register():
     bpy.types.WindowManager.partme_blender_ui_tab = bpy.props.EnumProperty(
         name="PartMe Blender MCP Tab", items=_TABS, default="WORK",
     )
+    bpy.types.WindowManager.partme_environment_details = bpy.props.BoolProperty(default=False, options={"SKIP_SAVE"})
     bpy.types.WindowManager.partme_http_diagnostics = bpy.props.BoolProperty(default=False, options={"SKIP_SAVE"})
     bpy.types.WindowManager.partme_sse_diagnostics = bpy.props.BoolProperty(default=False, options={"SKIP_SAVE"})
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     _provider_sync_attempts = 0
+    schedule_auto_start()
+    if not bpy.app.timers.is_registered(_detect_mcp_environment):
+        bpy.app.timers.register(_detect_mcp_environment, first_interval=0.5)
     if not bpy.app.timers.is_registered(_deferred_provider_sync):
         bpy.app.timers.register(_deferred_provider_sync, first_interval=0.1)
     if not bpy.app.timers.is_registered(_refresh_playback_ui):
@@ -1751,11 +1860,17 @@ def register():
 
 
 def unregister():
+    global _startup_request, _startup_error
+    _startup_request = None
+    _startup_error = ""
     from .remote import manager
     if bpy.app.timers.is_registered(_refresh_playback_ui):
         bpy.app.timers.unregister(_refresh_playback_ui)
     _playback_snapshot.clear()
     manager().shutdown()
+    for timer in (_detect_mcp_environment, _poll_mcp_repair, _auto_start_tick):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
     if bpy.app.timers.is_registered(_poll_remote_listeners):
         bpy.app.timers.unregister(_poll_remote_listeners)
     if bpy.app.timers.is_registered(_deferred_provider_sync):
@@ -1773,6 +1888,7 @@ def unregister():
         (bpy.types.Scene, "partme_blender_allow_proxies"),
         (bpy.types.Scene, "partme_blender_asset_strategy"),
         (bpy.types.WindowManager, "partme_blender_ui_tab"),
+        (bpy.types.WindowManager, "partme_environment_details"),
         (bpy.types.WindowManager, "partme_http_diagnostics"),
         (bpy.types.WindowManager, "partme_sse_diagnostics"),
     ):

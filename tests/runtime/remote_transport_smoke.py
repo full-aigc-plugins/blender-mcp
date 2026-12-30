@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 
 if "--" not in sys.argv:
@@ -18,9 +19,9 @@ if "--" not in sys.argv:
 addon_root = Path(sys.argv[sys.argv.index("--") + 1]).resolve()
 if not (addon_root / "partme_blender_mcp").is_dir():
     raise SystemExit("Add-on root does not contain partme_blender_mcp")
-mcp_python = os.environ.get("PARTME_BLENDER_MCP_PYTHON")
-if not mcp_python or not Path(mcp_python).is_file():
-    raise SystemExit("PARTME_BLENDER_MCP_PYTHON must point to the installed release runtime")
+# 不要求预填解释器。可选插件目录用于端到端验收设计插件的启动器。
+plugin_root = os.environ.get("PARTME_SMOKE_PLUGIN")
+mcp_python = None
 sys.path.insert(0, str(addon_root))
 tls_certfile = os.environ.get("PARTME_REMOTE_TLS_CERT", "")
 tls_keyfile = os.environ.get("PARTME_REMOTE_TLS_KEY", "")
@@ -87,11 +88,11 @@ def client_process(transport, address, report_path, token, *, hold_seconds=2, ca
     connect_args = (
         f"{address!r}, http_client=http_client"
         if transport == "streamable-http"
-        else (f"{address!r}, headers={{'Authorization': 'Bearer ' + {token!r}}}, "
+        else (f"{address!r}, headers={{'Authorization': 'Bearer ' + os.environ['PARTME_SMOKE_BEARER']}}, "
               "httpx_client_factory=client_factory")
     )
     source = f"""
-import anyio, base64, json, ssl
+import anyio, base64, json, os, ssl
 from pathlib import Path
 from mcp import ClientSession
 {client_import}
@@ -104,7 +105,8 @@ ssl_context = ssl.create_default_context(cafile={ca_file!r}) if {bool(ca_file)!r
 def client_factory(headers=None, timeout=None, auth=None):
     return client_httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, verify=ssl_context)
 async def main():
-    http_client = (client_httpx.AsyncClient(headers={{'Authorization': 'Bearer ' + {token!r}}},
+    # HTTPX 的普通短请求超时会在渲染尚未结束时关闭事件流。沿用 MCP 客户端的读超时。
+    http_client = (client_httpx.AsyncClient(timeout=client_httpx.Timeout(30.0, read=300.0), headers={{'Authorization': 'Bearer ' + os.environ['PARTME_SMOKE_BEARER']}},
                                             verify=ssl_context)
                    if {transport == 'streamable-http'!r} else None)
     async with connect({connect_args}) as streams:
@@ -152,11 +154,14 @@ async def main():
             await anyio.sleep({hold_seconds!r})
 anyio.run(main)
 """
-    return subprocess.Popen([mcp_python, "-c", source], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.Popen([mcp_python, "-c", source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env={**os.environ, "PARTME_SMOKE_BEARER": token})
 
 
 def stdio_client_process(report_path, descriptor_path):
     """通过官方客户端验证公开 stdio，不将就绪探测当成协议验收。"""
+    command = "node" if plugin_root else mcp_python
+    args = [str(Path(plugin_root) / "scripts/mcp_bootstrap.mjs")] if plugin_root else ["-m", "partme_blender_mcp"]
     source = f"""
 import anyio, base64, json, os
 from pathlib import Path
@@ -169,7 +174,7 @@ async def main():
     env['PYTHONPATH'] = os.pathsep.join(filter(None, [
         {str(addon_root)!r}, env.get('PYTHONPATH'),
     ]))
-    params = StdioServerParameters(command={mcp_python!r}, args=['-m', 'partme_blender_mcp'], env=env)
+    params = StdioServerParameters(command={command!r}, args={args!r}, env=env)
     async with stdio_client(params) as streams:
         async with ClientSession(*streams) as session:
             initialized = await session.initialize()
@@ -204,8 +209,20 @@ anyio.run(main)
 report = {"blender": bpy.app.version_string}
 bpy.ops.preferences.addon_enable(module="partme_blender_mcp")
 preferences = bpy.context.preferences.addons["partme_blender_mcp"].preferences
-preferences.mcp_python = mcp_python
-preferences.mcp_entrypoint = ""
+assert not preferences.mcp_python, "smoke requires an isolated user profile"
+assert not addon_runtime.is_running(), "background processes must not start a session"
+stale = os.environ.get("PARTME_SMOKE_STALE_CACHE") == "1"
+if stale:
+    from partme_blender_mcp import mcp_environment
+    preferences.mcp_python = str(mcp_environment.venv_python(mcp_environment.cache_root("0.1.2") / "venv"))
+    preferences.mcp_entrypoint = str(Path.home() / ".zcode/cli/plugins/cache/full-aigc-plugins/blender-design"
+                                     / "0.14.1/scripts/blender_mcp_server.py")
+    assert not Path(preferences.mcp_python).exists() and not Path(preferences.mcp_entrypoint).exists()
+    if plugin_root:
+        os.environ["PARTME_BLENDER_MCP_ENTRYPOINT"] = str(Path(plugin_root) / "scripts/blender_mcp_server.py")
+elif plugin_root:
+    preferences.mcp_entrypoint = str(Path(plugin_root) / "scripts/blender_mcp_server.py")
+original_paths = preferences.mcp_python, preferences.mcp_entrypoint
 preferences.remote_host = "127.0.0.1"
 preferences.http_port = free_port()
 preferences.sse_port = free_port()
@@ -220,12 +237,25 @@ report["tlsEnabled"] = bool(tls_certfile)
 
 output_root = Path(tempfile.mkdtemp(prefix="pbm-remote-out-"))
 bpy.context.scene.partme_blender_output_root = str(output_root)
-report["startResult"] = list(bpy.ops.partme_blender.start_connector())
+# 启动成功会保存设置，验收目录不得写回真实用户配置。
+with tempfile.TemporaryDirectory(prefix="pbm-config-") as config, patch.dict(os.environ, {"BLENDER_USER_CONFIG": config}):
+    assert Path(bpy.utils.user_resource("CONFIG")).resolve() == Path(config).resolve()
+    report["startResult"] = list(bpy.ops.partme_blender.start_connector())
+    assert (Path(config) / "partme_blender_mcp_settings.json").is_file()
 report["stdioRefresh"] = list(bpy.ops.partme_blender.refresh_access())
 
 from partme_blender_mcp.remote import manager  # noqa: E402
 
 stdio_status = manager().stdio_snapshot()
+mcp_python = manager().selected_python
+assert mcp_python and Path(mcp_python).is_file(), stdio_status
+assert (preferences.mcp_python, preferences.mcp_entrypoint) == original_paths
+report["staleManagedPaths"] = stale
+report["pythonSource"] = manager().python_source
+report["pythonVersion"] = manager().python_version
+report["sdkVersion"] = manager().sdk_version
+report["manualPython"] = manager().python_source == "manual"
+report["plugin"] = bool(plugin_root)
 report["stdioState"] = stdio_status["state"]
 report["stdioMessage"] = stdio_status.get("message", "")
 report["httpStart"] = list(bpy.ops.partme_blender.toggle_remote(transport="streamable-http", enabled=True))
@@ -353,6 +383,7 @@ report["httpClient2"] = json.loads(http_report_2.read_text(encoding="utf-8"))
 report["httpReconnectClient"] = json.loads(reconnect_report.read_text(encoding="utf-8"))
 report["stdioClient"] = json.loads(stdio_report.read_text(encoding="utf-8"))
 report["sseClient"] = json.loads(sse_report.read_text(encoding="utf-8"))
+assert (preferences.mcp_python, preferences.mcp_entrypoint) == original_paths
 report["revokeResult"] = list(bpy.ops.partme_blender.revoke_connector())
 bpy.ops.preferences.addon_disable(module="partme_blender_mcp")
 report["addonDisabled"] = "partme_blender_mcp" not in bpy.context.preferences.addons
@@ -372,6 +403,9 @@ required = {
     "revokeResult": ["FINISHED"],
     "addonDisabled": True,
 }
+# 不输出完整会话描述、目录和远程凭证。
+for key in ("stdioClient", "httpClient", "httpClient2", "httpReconnectClient", "sseClient"):
+    report[key].pop("response", None)
 print("REMOTE_TRANSPORT_SMOKE=" + json.dumps(report, ensure_ascii=False, sort_keys=True))
 for key, expected in required.items():
     if report.get(key) != expected:
