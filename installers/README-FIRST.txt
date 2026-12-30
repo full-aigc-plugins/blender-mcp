@@ -1,4 +1,4 @@
-PartMe Blender MCP 0.7.0-rc.3
+PartMe Blender MCP 0.7.0-rc.4
 
 最简单的安装方式 / Simplest installation:
 
@@ -14,7 +14,7 @@ Windows:
 
 然后在 Blender:
   Edit > Preferences > Add-ons > Install from Disk
-  选择同目录的 partme-blender-mcp-addon-0.7.0-rc.3.zip
+  选择同目录的 partme-blender-mcp-addon-0.7.0-rc.4.zip
   启用 PartMe Blender MCP
   按 N > PartMe MCP > Start MCP Server
 

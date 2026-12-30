@@ -12,6 +12,7 @@ from .authorization import AuthorizationManager
 from .execution_policy import ExecutionMode, ExecutionPolicy
 import math
 from .errors import HarnessError
+from .identity import object_references
 from .protocol import CommandRequest, PROTOCOL_VERSION
 
 
@@ -38,10 +39,11 @@ def _argument_summary(arguments: dict) -> str:
     return "; ".join(parts)
 
 
+TRANSACTION_COMMANDS = ("transaction.begin", "transaction.commit", "transaction.rollback")
 READ_ONLY_COMMANDS = {
     "session.capabilities", "session.status", "scene.inspect", "preview.capture", "export.file",
     "official_uploader.inspect", "official_uploader.status",
-    "transaction.begin", "transaction.commit", "transaction.rollback", "session.authorize",
+    *TRANSACTION_COMMANDS, "session.authorize",
 }
 READ_ONLY_COMMANDS.add("provider.external_action")
 READ_ONLY_COMMANDS.add("provider.task_control")
@@ -68,6 +70,15 @@ INSPECTION_COMMANDS = {
     "asset.polypizza_search", "asset.operation_result",
 }
 READ_ONLY_COMMANDS.update(INSPECTION_COMMANDS | {"session.resume"})
+# 这些查询只免除写事务，保留暂停、接管和仅评审模式各自的白名单。
+# mesh.select 仅在临时 BMesh 中计算索引，不更新 Blender 的活动选择。
+QUERY_COMMANDS = {
+    "geometry_nodes.inspect", "hair.inspect", "material.inspect_nodes",
+    "mesh.inspect", "mesh.select", "modifier.list", "object.describe",
+    "production.status", "retopo.validate", "rig.inspect", "simulation.cache_status",
+    "uv.detect_overlap", "uv.inspect", "uv.measure_texel_density",
+}
+READ_ONLY_COMMANDS.update(QUERY_COMMANDS)
 GATED_COMMANDS = {
     "asset.fetch_generated",
     "provider.external_action",
@@ -101,6 +112,7 @@ class HarnessSession:
     ):
         self.session_id = session_id
         self.scene_revision = 0
+        self._object_references = {}
         self.dispatch = dispatch
         self.authorization = authorization or AuthorizationManager()
         self.transactions = transactions
@@ -203,13 +215,14 @@ class HarnessSession:
                         "MILESTONE_NOT_APPROVED",
                         "export snapshot is not committed at the current scene revision",
                     )
-            if mutation and self.transactions is not None:
-                result = self.transactions.execute(
-                    request.transaction_id,
-                    lambda: self.dispatch(request.command, request.arguments),
-                ) or {}
-            else:
-                result = self.dispatch(request.command, request.arguments) or {}
+            with object_references(self._object_references, inspecting=request.command in QUERY_COMMANDS):
+                if mutation and self.transactions is not None:
+                    result = self.transactions.execute(
+                        request.transaction_id,
+                        lambda: self.dispatch(request.command, request.arguments),
+                    ) or {}
+                else:
+                    result = self.dispatch(request.command, request.arguments) or {}
             if request.command == "provider.external_action" and request.arguments.get("risk") == "paid_generation":
                 estimate = self.execution_policy.provider_action_cost(request.arguments)
                 if estimate is not None:

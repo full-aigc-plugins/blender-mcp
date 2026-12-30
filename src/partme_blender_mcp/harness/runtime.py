@@ -47,13 +47,23 @@ from .production_profile import ProductionProfile, RuntimeIdentity
 from .compat.selector import select_adapter
 from .registry import CommandRegistry
 from .runtime_catalog import RuntimeCommandRegistry
-from .session import HarnessSession
+from .session import HarnessSession, TRANSACTION_COMMANDS
 from .execution_policy import ExecutionMode, ExecutionPolicy
 from .provider_tasks import ProviderTaskError, get_provider_task_registry
 from .provider_registry import ProviderRegistryError, get_provider_registry
 
 
-def build_registry(bpy_module, *, runtime_mode: str = "managed", approved_output_root: Path | None = None, approved_asset_roots=(), revision_provider=lambda: 0) -> CommandRegistry:
+def _session_capabilities(registry, transactions_enabled):
+    # 事务由会话直接处理，不在业务命令注册表内重复注册。
+    commands = registry.capabilities()
+    if transactions_enabled:
+        commands.extend({"command": command, "risk": "standard"} for command in TRANSACTION_COMMANDS)
+        commands.sort(key=lambda item: item["command"])
+    return commands
+
+
+def build_registry(bpy_module, *, runtime_mode: str = "managed", approved_output_root: Path | None = None,
+                   approved_asset_roots=(), revision_provider=lambda: 0, transactions_enabled=False) -> CommandRegistry:
     scene = SceneCommands(bpy_module)
     objects = ObjectCommands(bpy_module)
     materials = MaterialCommands(bpy_module, asset_policy=PathPolicy(approved_asset_roots) if approved_asset_roots else None,
@@ -582,7 +592,9 @@ def build_registry(bpy_module, *, runtime_mode: str = "managed", approved_output
     )
     registry.register(
         "session.capabilities",
-        lambda _arguments: {"changedObjects": [], "result": {"commands": registry.capabilities()}},
+        lambda _arguments: {"changedObjects": [], "result": {
+            "commands": _session_capabilities(registry, transactions_enabled),
+        }},
         risk="read",
     )
     recipes = RecipeCommands(bpy_module, registry.dispatch)
@@ -632,9 +644,10 @@ def create_session(bpy_module, session_id: str, *, runtime_mode: str = "managed"
         approved_output_root=approved_output_root,
         approved_asset_roots=approved_asset_roots,
         revision_provider=lambda: holder["session"].scene_revision,
+        transactions_enabled=transactions is not None,
     )
     session = HarnessSession(session_id, dispatch=registry.dispatch, transactions=transactions, execution_policy=policy)
-    session.command_capabilities = registry.capabilities()
+    session.command_capabilities = _session_capabilities(registry, transactions is not None)
     holder["session"] = session
     return session
 
@@ -673,5 +686,7 @@ def prepare_session_reconfiguration(
         approved_output_root=output_root,
         approved_asset_roots=asset_roots,
         revision_provider=lambda: session.scene_revision,
+        transactions_enabled=session.transactions is not None,
     )
-    return registry.dispatch, registry.capabilities(), output_root, asset_roots
+    capabilities = _session_capabilities(registry, session.transactions is not None)
+    return registry.dispatch, capabilities, output_root, asset_roots

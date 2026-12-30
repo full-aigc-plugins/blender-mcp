@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .runtime import build_registry
+from .session import TRANSACTION_COMMANDS
 from .errors import HarnessError
 from .image_artifact import MAX_IMAGE_BYTES, inspect_image_bytes
 from .transport import Endpoint, send_request
@@ -29,11 +30,6 @@ ENVELOPE_PROPERTIES = {
     "_expectedSceneRevision": {"type": "integer", "minimum": 0},
     "_authorization": {"type": "string", "minLength": 1, "description": "Action-bound Harness authorization claim"},
 }
-CONTROL_TOOLS = {
-    "blender_transaction_begin": "transaction.begin",
-    "blender_transaction_commit": "transaction.commit",
-    "blender_transaction_rollback": "transaction.rollback",
-}
 PUBLIC_EXCLUDED_COMMANDS = {"advanced.execute_python", "provider.task_control"}
 
 
@@ -46,6 +42,9 @@ class McpAdapterError(RuntimeError):
 def command_tool_name(command: str) -> str:
     """Return a stable MCP-safe name which remains reversible by inspection."""
     return "blender_" + command.replace(".", "_")
+
+
+CONTROL_TOOLS = {command_tool_name(command): command for command in TRANSACTION_COMMANDS}
 
 
 def _static_registry():

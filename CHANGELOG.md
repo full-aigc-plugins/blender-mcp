@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.4] - 2026-12-30
+
+### Fixed
+
+- Allow 14 read-only queries to run without a write transaction. Reuse temporary
+  object IDs within a session without changing data in the Blender file.
+- Advertise begin, commit and rollback on transaction-enabled connections during
+  startup and reconfiguration. Keep existing approval and execution policies.
+
 ## [0.7.0-rc.3] - 2026-12-30
 
 ### Added

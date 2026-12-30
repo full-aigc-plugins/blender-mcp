@@ -86,6 +86,7 @@ class HarnessRuntime:
             except FileNotFoundError:
                 pass
 
+        self.session.command_capabilities = capabilities
         self.session.apply_reconfiguration(
             dispatch=dispatch,
             execution_policy=execution_policy,

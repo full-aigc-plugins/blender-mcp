@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,13 +16,50 @@ sys.path.insert(0, str(ROOT / "src"))
 from partme_blender_mcp.harness.mcp_adapter import (  # noqa: E402
     DescriptorBridge,
     McpAdapterError,
+    build_tool_catalog,
     discover_bridge,
 )
+from partme_blender_mcp.harness.runtime import create_session, prepare_session_reconfiguration  # noqa: E402
 from partme_blender_mcp.harness.runtime_contract import build_runtime_contract  # noqa: E402
+from partme_blender_mcp.harness.transaction import TransactionManager  # noqa: E402
 from partme_blender_mcp.harness.version import __version__  # noqa: E402
 
 
 class RuntimeContractHandshakeTests(unittest.TestCase):
+    def test_live_manifest_covers_every_public_command_and_control(self):
+        bpy = SimpleNamespace(app=SimpleNamespace(version=(5, 2, 1), background=False, version_string="test"))
+        controls = {"transaction.begin", "transaction.commit", "transaction.rollback"}
+        public = {value for tool in build_tool_catalog()
+                  for key, value in tool.get("_meta", {}).items()
+                  if key in {"codexBlenderCommand", "codexBlenderControl"}}
+        self.assertTrue(controls <= public)
+        for mode in ("managed", "connector"):
+            for enabled in (True, False):
+                with self.subTest(mode=mode, enabled=enabled), tempfile.TemporaryDirectory() as folder:
+                    tx = TransactionManager(capture=lambda: {}, restore=lambda _: None) if enabled else None
+                    session = create_session(bpy, "contract-test", runtime_mode=mode,
+                                             transactions=tx, approved_output_root=Path(folder))
+                    self.addCleanup(session.revoke)
+                    dispatch, capabilities, *_ = prepare_session_reconfiguration(
+                        bpy, session, runtime_mode=mode, approved_output_root=Path(folder),
+                        execution_policy=session.execution_policy)
+                    self.addCleanup(dispatch.__self__.close)
+                    for handler, manifest in ((session.dispatch, session.command_capabilities),
+                                              (dispatch, capabilities)):
+                        contract = build_runtime_contract(manifest)
+                        names = {entry["command"] for entry in contract["capabilities"]}
+                        self.assertEqual(public - names, set() if enabled else controls)
+                        self.assertEqual(handler("session.capabilities", {})["result"]["commands"], manifest)
+                        path = self._write_descriptor(folder, **contract)
+                        bridge = DescriptorBridge(descriptor_path=path, sender=lambda _endpoint, _token, req: req)
+                        for command in controls:
+                            if enabled:
+                                self.assertEqual(bridge.call(command, {}, transaction_id="trial")["command"], command)
+                            else:
+                                with self.assertRaises(McpAdapterError) as error:
+                                    bridge.call(command, {}, transaction_id="trial")
+                                self.assertEqual(error.exception.code, "ADDON_RUNTIME_CAPABILITY_MISMATCH")
+
     def _write_descriptor(self, folder: str, **overrides) -> Path:
         capabilities = [
             {"command": "scene.screenshot", "risk": "standard"},

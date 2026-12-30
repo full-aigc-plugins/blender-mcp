@@ -1,10 +1,29 @@
 """Stable object identity in addition to compatibility name lookup."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 
 from .errors import HarnessError
 
 
 OBJECT_ID_KEY = 'partme_blender_object_id'
+_reference_scope = ContextVar("blender_object_references", default=None)
+
+
+@contextmanager
+def object_references(references, *, inspecting):
+    """让同一会话的命令共享临时引用，分发结束后恢复调用者上下文。"""
+    token = _reference_scope.set((references, inspecting))
+    try:
+        yield
+    finally:
+        _reference_scope.reset(token)
+
+
+def _reference_key(obj):
+    # session_uid 跨 RNA 包装对象稳定。持久标识一旦被外部改写，旧引用即失效。
+    saved = obj.get(OBJECT_ID_KEY) if hasattr(obj, "get") else None
+    return (getattr(obj, "session_uid", None) or id(obj), saved if isinstance(saved, str) else None)
 
 
 class ObjectResolver:
@@ -22,7 +41,12 @@ class ObjectResolver:
             owners = sorted([obj, *collisions], key=lambda other: other.name)
             if current and owners[0] is obj:
                 return current
-            current = 'obj_' + uuid4().hex
+            references, inspecting = _reference_scope.get() or ({}, False)
+            key = _reference_key(obj)
+            current = references.get(key) or 'obj_' + uuid4().hex
+            if inspecting:
+                references[key] = current
+                return current
             if hasattr(obj, '__setitem__'):
                 obj[OBJECT_ID_KEY] = current
             else:
@@ -42,9 +66,11 @@ class ObjectResolver:
         if not name and not stable_id:
             raise HarnessError('INVALID_ARGUMENT', 'name or objectId is required')
         by_name = self.bpy.data.objects.get(name) if isinstance(name, str) else None
+        references, _ = _reference_scope.get() or ({}, False)
         matches = [obj for obj in self.bpy.data.objects if stable_id and
                    (getattr(obj, 'get', lambda *_: None)(OBJECT_ID_KEY) == stable_id
-                    or self._fallback.get(id(obj)) == stable_id)]
+                    or self._fallback.get(id(obj)) == stable_id
+                    or (references and references.get(_reference_key(obj)) == stable_id))]
         if len(matches) > 1:
             matches.sort(key=lambda obj: obj.name)
             for duplicate in matches[1:]:
@@ -53,7 +79,7 @@ class ObjectResolver:
         by_id = matches[0] if matches else None
         if name and stable_id and by_name is not by_id:
             raise HarnessError('OBJECT_ID_MISMATCH', 'name and objectId identify different objects')
-        obj = by_name or by_id
+        obj = by_name if by_name is not None else by_id
         if obj is None:
             raise HarnessError('OBJECT_NOT_FOUND', 'object locator did not match an object')
         if required_type and obj.type not in required_type:
