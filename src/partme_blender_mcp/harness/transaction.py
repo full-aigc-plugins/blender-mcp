@@ -10,10 +10,11 @@ from pathlib import Path
 from collections.abc import Callable
 
 from .errors import HarnessError
+from .main_thread import NextTick
 
 
 class TransactionManager:
-    def __init__(self, *, capture: Callable[[], object], restore: Callable[[object], None], journal_path: Path | None = None):
+    def __init__(self, *, capture: Callable[[], object], restore: Callable[[object], bool | NextTick | None], journal_path: Path | None = None):
         self._capture = capture
         self._restore = restore
         self._journal_path = Path(journal_path) if journal_path else None
@@ -39,14 +40,11 @@ class TransactionManager:
         transaction = self._require_active(transaction_id)
         try:
             return callback()
-        except BaseException:
-            self._rollback_transaction(transaction)
-            raise
+        except BaseException as error:
+            return self._rollback_transaction(transaction, error)
 
-    def rollback(self, transaction_id: str) -> dict:
-        transaction = self._require_active(transaction_id)
-        self._rollback_transaction(transaction)
-        return self.status(transaction_id)
+    def rollback(self, transaction_id: str) -> dict | NextTick:
+        return self._rollback_transaction(self._require_active(transaction_id))
 
     def commit(self, transaction_id: str, *, scene_revision: int) -> dict:
         transaction = self._require_active(transaction_id)
@@ -71,16 +69,40 @@ class TransactionManager:
             raise HarnessError("TRANSACTION_NOT_ACTIVE", f"transaction is {transaction['state']}: {transaction_id}")
         return transaction
 
-    def _rollback_transaction(self, transaction: dict) -> None:
+    def _rollback_transaction(self, transaction: dict, error=None):
         try:
-            restore_result = self._restore(deepcopy(transaction["snapshot"]))
-            restored = restore_result if isinstance(restore_result, bool) else self._capture() == transaction["snapshot"]
-            transaction["restoration"] = "confirmed" if restored else "failed"
+            result = self._restore(deepcopy(transaction["snapshot"]))
+            if result is None:
+                result = self._capture() == transaction["snapshot"]
         except Exception:
+            result = False
+        if isinstance(result, NextTick):
+            transaction["state"] = "restoring"
+            self._write_journal()
+
+            def finish():
+                try:
+                    verified = result.finish()
+                except Exception:
+                    verified = False
+                return self._finish_rollback(transaction, verified, error)
+
+            return NextTick(finish)
+        return self._finish_rollback(transaction, result, error)
+
+    def _finish_rollback(self, transaction, verified, error):
+        if verified is not True:
             transaction["restoration"] = "failed"
+            transaction["state"] = "rollback_failed"
+            self._write_journal()
+            raise HarnessError("ROLLBACK_FAILED", "project restoration could not be verified; inspect the scene")
+        transaction["restoration"] = "confirmed"
         transaction["state"] = "rolled_back"
         transaction.pop("snapshot", None)
         self._write_journal()
+        if error is not None:
+            raise error
+        return self.status(transaction["transactionId"])
 
     def _write_journal(self) -> None:
         if self._journal_path is None:

@@ -13,6 +13,7 @@ from .execution_policy import ExecutionMode, ExecutionPolicy
 import math
 from .errors import HarnessError
 from .identity import object_references
+from .main_thread import NextTick
 from .protocol import CommandRequest, PROTOCOL_VERSION
 
 
@@ -139,7 +140,7 @@ class HarnessSession:
         self._changed_objects = []
         self._last_error = None
 
-    def handle(self, payload: dict) -> dict:
+    def handle(self, payload: dict) -> dict | NextTick:
         request_id = payload.get("requestId", "") if isinstance(payload, dict) else ""
         if request_id in self._responses:
             return copy.deepcopy(self._responses[request_id])
@@ -166,6 +167,8 @@ class HarnessSession:
                 return copy.deepcopy(response)
             if request.command.startswith("transaction."):
                 response = self._handle_transaction(request)
+                if isinstance(response, NextTick):
+                    return self._defer_rollback(request, payload, response)
                 self._remember(request_id, response)
                 self._record_audit(payload, response)
                 return copy.deepcopy(response)
@@ -221,6 +224,8 @@ class HarnessSession:
                         request.transaction_id,
                         lambda: self.dispatch(request.command, request.arguments),
                     ) or {}
+                    if isinstance(result, NextTick):
+                        return self._defer_rollback(request, payload, result)
                 else:
                     result = self.dispatch(request.command, request.arguments) or {}
             if request.command == "provider.external_action" and request.arguments.get("risk") == "paid_generation":
@@ -247,14 +252,29 @@ class HarnessSession:
                 response["snapshotId"] = result["snapshotId"]
             if "result" in result:
                 response["result"] = result["result"]
-        except HarnessError as exc:
-            self._sync_rolled_back_revision(payload)
-            response = self._error_response(request_id, exc)
-            self._last_error = {"code": exc.code, "message": str(exc)}
         except Exception as exc:
-            self._sync_rolled_back_revision(payload)
-            response = self._error_response(request_id, HarnessError("COMMAND_FAILED", str(exc)))
-            self._last_error = {"code": "COMMAND_FAILED", "message": str(exc)}
+            response = self._command_error(request_id, payload, exc)
+        return self._record_response(request_id, payload, response)
+
+    def _defer_rollback(self, request, payload, pending):
+        def finish():
+            try:
+                result = pending.finish()
+                self._sync_rolled_back_revision(payload)
+                response = self._transaction_response(request, result)
+            except Exception as exc:
+                response = self._command_error(request.request_id, payload, exc)
+            return self._record_response(request.request_id, payload, response)
+
+        return NextTick(finish)
+
+    def _command_error(self, request_id, payload, exc):
+        self._sync_rolled_back_revision(payload)
+        error = exc if isinstance(exc, HarnessError) else HarnessError("COMMAND_FAILED", str(exc))
+        self._last_error = {"code": error.code, "message": str(error)}
+        return self._error_response(request_id, error)
+
+    def _record_response(self, request_id, payload, response):
         if not self._is_retryable_denial(response):
             self._remember(request_id, response)
         self._record_audit(payload, response)
@@ -279,16 +299,22 @@ class HarnessSession:
     def _sync_rolled_back_revision(self, payload) -> None:
         if self.transactions is None or not isinstance(payload, dict):
             return
-        if payload.get("transactionId") in self._invalid_transactions:
+        transaction_id = payload.get("transactionId")
+        if not isinstance(transaction_id, str) or transaction_id not in self._active_transactions:
             return
-        try:
-            transaction_status = self.transactions.status(payload.get("transactionId"))
-            if transaction_status["state"] == "rolled_back":
-                self.scene_revision = transaction_status["beginRevision"]
-        except Exception:
-            pass
+        transaction_status = self.transactions.status(transaction_id)
+        if transaction_status["state"] == "rollback_failed":
+            # 当前内存可能只恢复了部分数据，旧快照、写事务与一次性授权都不能沿用。
+            self.needs_inspection = True
+            self._invalid_transactions.update(self._active_transactions)
+            self._active_transactions.clear()
+            self._approved_snapshots.clear()
+            self._local_approvals.clear()
+        elif transaction_status["state"] == "rolled_back" and transaction_status["restoration"] == "confirmed":
+            self._active_transactions.discard(transaction_id)
+            self.scene_revision = transaction_status["beginRevision"]
 
-    def _handle_transaction(self, request: CommandRequest) -> dict:
+    def _handle_transaction(self, request: CommandRequest) -> dict | NextTick:
         if self.transactions is None:
             raise HarnessError("TRANSACTIONS_UNAVAILABLE", "transaction manager is unavailable")
         if request.arguments:
@@ -302,10 +328,15 @@ class HarnessSession:
             self._active_transactions.discard(request.transaction_id)
         elif request.command == "transaction.rollback":
             result = self.transactions.rollback(request.transaction_id)
+            if isinstance(result, NextTick):
+                return result
             self.scene_revision = result["beginRevision"]
             self._active_transactions.discard(request.transaction_id)
         else:
             raise HarnessError("UNKNOWN_COMMAND", f"unknown command: {request.command}")
+        return self._transaction_response(request, result)
+
+    def _transaction_response(self, request, result):
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "requestId": request.request_id,

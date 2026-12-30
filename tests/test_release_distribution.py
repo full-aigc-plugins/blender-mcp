@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.0-rc.4"
+VERSION = "0.7.0-rc.5"
 
 
 class RepositoryStructureTests(unittest.TestCase):

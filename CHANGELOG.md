@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.5] - 2026-12-30
+
+### Fixed
+
+- Restore unused local data, pre-transaction edits and the saved or untitled
+  project identity on explicit and automatic rollback. Preserve existing autosaves.
+- Report `ROLLBACK_FAILED` and require inspection when restoration cannot be
+  verified. Only confirmed rollbacks rewind the scene revision.
+
 ## [0.7.0-rc.4] - 2026-12-30
 
 ### Fixed

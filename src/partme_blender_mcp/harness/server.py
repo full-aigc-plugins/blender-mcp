@@ -138,7 +138,10 @@ def start_harness(
     runtime_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
     token = secrets.token_urlsafe(32)
-    checkpoint_store = BlenderCheckpointStore(bpy_module, runtime_dir / "checkpoints")
+    checkpoint_store = BlenderCheckpointStore(
+        bpy_module, runtime_dir / "checkpoints",
+        wait_for_notifications=not getattr(bpy_module.app, "background", True),
+    )
     transactions = TransactionManager(
         capture=checkpoint_store.capture,
         restore=checkpoint_store.restore,

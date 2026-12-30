@@ -1,56 +1,204 @@
-"""Persistent Blender checkpoint capture and verified restore."""
+"""Blender 工程检查点。仅在工程身份和数据均通过核验时确认回滚。"""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import secrets
+import shutil
 from pathlib import Path
+
+from .errors import HarnessError
+from .main_thread import NextTick
 
 
 class BlenderCheckpointStore:
-    def __init__(self, bpy_module, checkpoint_dir: Path):
+    def __init__(self, bpy_module, checkpoint_dir: Path, *, wait_for_notifications=False):
         self.bpy = bpy_module
+        self.wait_for_notifications = wait_for_notifications
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
+    def _blocks(self):
+        # all_ids 是其他集合的汇总视图。运行时 ID（如评估副本）不属于工程。
+        data = self.bpy.data
+        for prop in data.bl_rna.properties:
+            if prop.type == "COLLECTION" and prop.identifier != "all_ids":
+                for block in getattr(data, prop.identifier):
+                    if not getattr(block, "is_runtime_data", False):
+                        yield prop.identifier, block
+
     def signature(self) -> str:
-        scene = self.bpy.context.scene
-        objects = []
-        for obj in sorted(self.bpy.data.objects, key=lambda item: item.name):
-            objects.append(
-                {
-                    "name": obj.name,
-                    "type": obj.type,
-                    "location": self._vector(obj.location),
-                    "rotation": self._vector(obj.rotation_euler),
-                    "scale": self._vector(obj.scale),
-                }
-            )
-        return json.dumps(
-            {
-                "objects": objects,
-                "frameStart": int(scene.frame_start),
-                "frameEnd": int(scene.frame_end),
-                "camera": getattr(getattr(scene, "camera", None), "name", None),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
+        data = self.bpy.data
+        context = self.bpy.context
+        blocks = sorted(
+            (kind, item.name, item.library.filepath if item.library else "", item.use_fake_user)
+            for kind, item in self._blocks()
         )
+        materials = sorted(
+            (m.name_full, m.users, self._vector(m.diffuse_color),
+             sorted((n.name, n.bl_idname) for n in m.node_tree.nodes) if m.node_tree else [])
+            for m in data.materials
+        )
+        objects = sorted(
+            (o.name_full, o.type, self._vector(o.location), self._vector(o.rotation_euler),
+             self._vector(o.scale), getattr(o.data, "name_full", None),
+             [getattr(slot.material, "name_full", None) for slot in o.material_slots])
+            for o in data.objects
+        )
+        scenes = sorted(
+            (s.name_full, s.frame_start, s.frame_end, s.frame_current, s.frame_subframe,
+             getattr(s.camera, "name_full", None), s.render.filepath, sorted(o.name_full for o in s.objects))
+            for s in data.scenes
+        )
+        return json.dumps({
+            "filepath": data.filepath, "saved": data.is_saved, "dirty": data.is_dirty,
+            "blocks": blocks, "materials": materials, "objects": objects, "scenes": scenes,
+            "scene": context.scene.name_full, "layer": context.view_layer.name, "mode": context.mode,
+            "active": getattr(context.view_layer.objects.active, "name_full", None),
+            "selection": sorted(o.name_full for o in context.view_layer.objects if o.select_get()),
+        }, sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def _save_recovery_file(self, destination):
+        # Blender 的恢复写入携带原始路径以及未保存的图像。操作符只允许写进程专用的固定位置。
+        source = self.bpy.data.filepath
+        stem = Path(source).name[:-6] + "_" if source else ""
+        base = Path(self.bpy.app.tempdir).parent
+        slot = base / f"{stem}{os.getpid()}_autosave.blend"
+        if (not base.is_absolute() or slot.is_symlink() or (slot.exists() and not slot.is_file())
+                or os.path.lexists(str(slot) + "@") or (source and Path(source) == slot)):
+            raise HarnessError("CHECKPOINT_FAILED", "unsafe Blender autosave location")
+        # 暂存已有自动保存并在任何出口原样归还。检查点可能位于另一个卷。
+        previous = None
+        if slot.exists():
+            previous = base / (".partme-" + secrets.token_hex(16) + ".blend")
+            slot.rename(previous)
+        try:
+            result = self.bpy.ops.wm.save_auto_save()
+            if result != {"FINISHED"} or slot.is_symlink() or not slot.is_file() or not slot.stat().st_size:
+                raise HarnessError("CHECKPOINT_FAILED", "Blender did not write a recovery file")
+            with slot.open("rb") as src, destination.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+        finally:
+            if previous is not None:
+                previous.replace(slot)
+            else:
+                slot.unlink(missing_ok=True)
 
     def capture(self) -> dict:
-        path = self.checkpoint_dir / ("checkpoint-" + secrets.token_hex(12) + ".blend")
+        bpy = self.bpy
+        if "save_auto_save" not in dir(bpy.ops.wm):
+            return self._capture_undo()
         signature = self.signature()
-        self.bpy.ops.wm.save_as_mainfile(filepath=str(path), copy=True, check_existing=False)
-        return {"path": str(path), "signature": signature}
+        path = self.checkpoint_dir / ("checkpoint-" + secrets.token_hex(12) + ".blend")
+        try:
+            # 先收集，避免处理期间 ID 用户数变化。已有伪用户、链接库及运行时数据不改动。
+            temporary, linked = [], []
+            for kind, block in self._blocks():
+                if block.users or block.use_fake_user:
+                    continue
+                if block.library:
+                    linked.append(block)
+                else:
+                    temporary.append((kind, block.name))
+            protected = []
+            reference = None
+            try:
+                if linked:
+                    # 链接数据的伪用户由源库决定。仅在本地场景保存一个临时 ID 引用组。
+                    owner = next((s for s in bpy.data.scenes if not s.library and not s.override_library), None)
+                    key = "_partme_checkpoint_" + secrets.token_hex(12)
+                    if owner is None or key in owner:
+                        raise HarnessError("CHECKPOINT_FAILED", "no local scene to protect linked data")
+                    reference = (owner.name, key)
+                    owner[key] = {str(i): block for i, block in enumerate(linked)}
+                for kind, name in temporary:
+                    block = getattr(bpy.data, kind)[name, None]
+                    block.use_fake_user = True
+                    protected.append((kind, name))
+                    if not block.use_fake_user:
+                        raise HarnessError("CHECKPOINT_FAILED", "cannot protect an unreferenced data block")
+                self._save_recovery_file(path)
+            finally:
+                self._clear_temporary_users(protected, reference)
+            if self.signature() != signature:
+                raise HarnessError("CHECKPOINT_FAILED", "capturing the checkpoint changed the project")
+            return {"path": str(path), "signature": signature, "sha256": self._digest(path),
+                    "filepath": bpy.data.filepath, "dirty": bpy.data.is_dirty,
+                    "temporary": temporary, "reference": reference}
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
 
-    def restore(self, snapshot: dict) -> bool:
+    def _clear_temporary_users(self, temporary, reference):
+        # 一项清理失败时仍应尽量归还其他数据块的原状态。
+        failed = False
+        if reference:
+            name, key = reference
+            try:
+                del self.bpy.data.scenes[name, None][key]
+            except (KeyError, ReferenceError, RuntimeError, TypeError):
+                failed = True
+        for kind, name in temporary:
+            try:
+                getattr(self.bpy.data, kind)[name, None].use_fake_user = False
+            except (KeyError, ReferenceError, RuntimeError, TypeError):
+                failed = True
+        if failed:
+            raise HarnessError("ROLLBACK_FAILED", "could not restore temporary project references")
+
+    def _capture_undo(self):
+        # 较旧的 Blender 没有手动触发自动保存的入口。只允许回到相邻的原生撤销步骤。
+        bpy = self.bpy
+        signature = self.signature()
+        if (not bpy.context.preferences.edit.use_global_undo or not bpy.ops.ed.undo_push.poll()
+                or bpy.ops.ed.undo_push(message="PartMe transaction") != {"FINISHED"}):
+            raise HarnessError("CHECKPOINT_FAILED", "Blender cannot create an undo checkpoint")
+        return {"undo": True, "signature": signature, "filepath": bpy.data.filepath}
+
+    def _verify_after_load(self, snapshot):
+        # 前台处理 ND_FILEREAD 时把当前工程标记为已保存。等通知生效后再恢复原来的修改标记。
+        bpy = self.bpy
+        if snapshot["dirty"] and not bpy.data.is_dirty and bpy.data.filepath == snapshot["filepath"]:
+            with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+                if bpy.ops.ed.undo_push(message="PartMe restored edits") != {"FINISHED"}:
+                    return False
+        return self.signature() == snapshot["signature"]
+
+    def restore(self, snapshot: dict) -> bool | NextTick:
+        bpy = self.bpy
+        if snapshot.get("undo"):
+            if bpy.data.filepath != snapshot["filepath"]:
+                return False
+            if bpy.ops.ed.undo_push(message="PartMe rollback") != {"FINISHED"}:
+                return False
+            return bpy.ops.ed.undo() == {"FINISHED"} and self.signature() == snapshot["signature"]
+
         path = Path(snapshot["path"])
-        if not path.is_file():
+        if (path.parent != self.checkpoint_dir or path.is_symlink() or not path.is_file()
+                or self._digest(path) != snapshot.get("sha256")):
             return False
-        self.bpy.ops.wm.open_mainfile(filepath=str(path))
+        if bpy.data.filepath != snapshot["filepath"]:
+            return False
+        if snapshot["filepath"]:
+            result = bpy.ops.wm.recover_auto_save(filepath=str(path), use_scripts=False)
+        else:
+            # 恢复空路径时 recover_auto_save 会把检查点路径当作文件名。启动文件加载保留未命名状态。
+            result = bpy.ops.wm.read_homefile(filepath=str(path), load_ui=True, use_splash=False,
+                                              use_factory_startup=False)
+        if result != {"FINISHED"}:
+            return False
+        self._clear_temporary_users(snapshot["temporary"], snapshot.get("reference"))
+        if self.wait_for_notifications:
+            return NextTick(lambda: self._verify_after_load(snapshot))
         return self.signature() == snapshot["signature"]
 
     @staticmethod
     def _vector(value):
         return [round(float(component), 9) for component in value]
-
