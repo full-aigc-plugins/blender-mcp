@@ -80,14 +80,16 @@ class TransactionManager:
             transaction["state"] = "restoring"
             self._write_journal()
 
-            def finish():
+            def finish(pending):
                 try:
-                    verified = result.finish()
+                    verified = pending.finish()
                 except Exception:
                     verified = False
+                if isinstance(verified, NextTick):
+                    return NextTick(lambda: finish(verified))
                 return self._finish_rollback(transaction, verified, error)
 
-            return NextTick(finish)
+            return NextTick(lambda: finish(result))
         return self._finish_rollback(transaction, result, error)
 
     def _finish_rollback(self, transaction, verified, error):

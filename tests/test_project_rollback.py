@@ -115,7 +115,7 @@ class ProjectRollbackTests(unittest.TestCase):
                 slot.write_bytes(b"incomplete")
                 return {"CANCELLED"}
 
-            data = SimpleNamespace(filepath=str(base / "model.blend"), materials={("Zero", None): material})
+            data = SimpleNamespace(filepath=str(base / "model.blend"), images=[], materials={("Zero", None): material})
             bpy = SimpleNamespace(data=data, app=SimpleNamespace(tempdir=str(base / "blender_session")),
                                   ops=SimpleNamespace(wm=SimpleNamespace(save_auto_save=cancel)))
             store = BlenderCheckpointStore(bpy, base / "checkpoints")
@@ -132,11 +132,11 @@ class ProjectRollbackTests(unittest.TestCase):
             path = Path(root) / "checkpoint-test.blend"
             path.write_bytes(b"test")
             load = Mock(return_value={"CANCELLED"})
-            bpy = SimpleNamespace(data=SimpleNamespace(filepath="user.blend"),
+            bpy = SimpleNamespace(data=SimpleNamespace(filepath="user.blend", images=[]),
                                   ops=SimpleNamespace(wm=SimpleNamespace(recover_auto_save=load)))
             store = BlenderCheckpointStore(bpy, Path(root))
             store.signature = Mock(return_value="wrong material or path")
-            record = dict(path=str(path), filepath="user.blend", signature="before", temporary=[], sha256="wrong")
+            record = dict(path=str(path), filepath="user.blend", signature="before", temporary=[], sha256="wrong", images={})
             self.assertFalse(store.restore(record))
             load.assert_not_called()
             record["sha256"] = store._digest(path)
@@ -160,7 +160,7 @@ class ProjectRollbackTests(unittest.TestCase):
 
     def test_legacy_undo_checks_original_state_before_undo_push(self):
         with tempfile.TemporaryDirectory() as root:
-            data = SimpleNamespace(filepath="", is_dirty=False)
+            data = SimpleNamespace(filepath="", is_dirty=False, images=[])
 
             def push(message):
                 data.is_dirty = True
@@ -195,6 +195,30 @@ class ProjectRollbackTests(unittest.TestCase):
                     else:
                         self.assertEqual(response["error"]["code"], "EDIT_FAILED" if verified else "ROLLBACK_FAILED")
                     self.assertEqual(session.handle({"requestId": "op-3"}), response)
+
+    def test_pixel_verification_controls_the_final_reply_and_replay(self):
+        for implicit in (False, True):
+            for verified in (False, True):
+                with self.subTest(implicit=implicit, verified=verified):
+                    verify = Mock(return_value=verified)
+                    pending, tx, session, _ = self.exercise(lambda _, check=verify: NextTick(
+                        lambda: NextTick(check)), implicit)
+                    pending = pending.finish()
+                    self.assertIsInstance(pending, NextTick)
+                    self.assertEqual(tx.status("tx")["state"], "restoring")
+                    self.assertEqual(session.scene_revision, 1)
+                    verify.assert_not_called()
+                    reply = pending.finish()
+                    verify.assert_called_once()
+                    self.assertEqual(reply["sceneRevision"], 0 if verified else 1)
+                    self.assertEqual(session.needs_inspection, not verified)
+                    expected = "confirmed" if verified else "failed"
+                    self.assertEqual(tx.status("tx")["restoration"], expected)
+                    if not verified:
+                        self.assertEqual(reply["error"]["code"], "ROLLBACK_FAILED")
+                    elif implicit:
+                        self.assertEqual(reply["error"]["code"], "EDIT_FAILED")
+                    self.assertEqual(session.handle({"requestId": "op-3"}), reply)
 
     @staticmethod
     def _observed_executor():

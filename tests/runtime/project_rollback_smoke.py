@@ -9,11 +9,13 @@ import os
 import sys
 import tempfile
 import traceback
+from array import array
 from pathlib import Path
 
 import bpy
 
 sys.path.insert(0, sys.argv[sys.argv.index("--") + 1])
+from partme_blender_mcp.harness.errors import HarnessError
 from partme_blender_mcp.harness.identity import OBJECT_ID_KEY, ObjectResolver, object_references
 from partme_blender_mcp.harness.main_thread import NextTick
 from partme_blender_mcp.harness.snapshot import BlenderCheckpointStore
@@ -47,7 +49,10 @@ def inspect():
         "nodes": (list(node.outputs[0].default_value), material["tag"]) if node else None,
         "orphans": [sorted(getattr(data, name).keys()) for name in ("node_groups", "actions", "meshes", "collections")],
         "animation": data.objects["Cube"].animation_data.action.name,
-        "image": list(data.images["Pixels"].pixels) if "Pixels" in data.images else None,
+        "images": {im.name: (tuple(im.size), im.is_dirty, im.users, im.is_float, im.channels,
+                             hashlib.sha256(array("f", im.pixels)).hexdigest())
+                   for im in data.images if im.source == "GENERATED"},
+        "texture": material.node_tree.nodes["Texture"].image.name if material else None,
         "text": data.texts["Note"].as_string(),
     }
 
@@ -108,6 +113,17 @@ def check(root, saved, dirty):
     node.outputs[0].default_value = (0.2, 0.3, 0.4, 1.0)
     data.materials.new("AlreadyFake").use_fake_user = True
     data.images.new("Pixels", 4, 4).pixels[0] = 0.37
+    data.images.new("Pristine", 7, 5)
+    for floating in (False, True):
+        im = data.images.new("HDR" if floating else "Byte", 9, 7, alpha=floating, float_buffer=floating)
+        values = array("f", ((i % 256) / 255 for i in range(len(im.pixels))))
+        if floating:
+            values[:4] = array("f", (-0.125, 2.5, 0.3, 0))
+            texture = mat.node_tree.nodes.new("ShaderNodeTexImage")
+            texture.name = "Texture"
+            texture.image = im
+        im.pixels.foreach_set(values)
+        im.update()
     if dirty:
         with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
             bpy.ops.ed.undo_push(message="Existing user edit")
@@ -149,6 +165,8 @@ def check(root, saved, dirty):
                 data.materials.new("Temporary").use_fake_user = True
                 data.scenes["Other"].frame_set(3)
                 data.images["Pixels"].pixels[0] = 0.95
+                data.images["HDR"].pixels[3] = 0.5
+                data.images.remove(data.images["Byte"])
                 data.texts["Note"].clear()
                 data.objects.remove(data.objects["Cube"], do_unlink=True)
                 data.objects.new("Cube", None)
@@ -159,10 +177,7 @@ def check(root, saved, dirty):
             if mode == "automatic":
                 try:
                     pending = tx.execute(mode, edit)
-                    if isinstance(pending, NextTick):
-                        assert tx.status(mode)["state"] == "restoring"
-                        yield
-                        pending.finish()
+                    yield from finish_rollback(pending, tx, mode)
                 except ValueError as error:
                     assert str(error) == "revert"
                 else:
@@ -170,10 +185,7 @@ def check(root, saved, dirty):
             else:
                 tx.execute(mode, edit)
                 pending = tx.rollback(mode)
-                if isinstance(pending, NextTick):
-                    assert tx.status(mode)["state"] == "restoring"
-                    yield
-                    pending.finish()
+                yield from finish_rollback(pending, tx, mode)
             yield  # 回执后再独立读取一次，防止前台重置 is_dirty
             now = inspect()
             changed = [k for k in expected if now[k] != expected[k]]
@@ -186,9 +198,37 @@ def check(root, saved, dirty):
                 assert resolver.ensure_id(restored) == prior_id
             assert not list((root / "checkpoints").glob("*/**/*.blend"))
             assert all(digest(p) == value for p, value in files.items())
+        if not bpy.app.background:
+            tx.begin("late", scene_revision=1)
+            pending = tx.rollback("late")
+            yield
+            final = pending.finish()
+            assert isinstance(final, NextTick) and tx.status("late")["state"] == "restoring"
+            yield
+            data.images["HDR"].pixels[-1] = 0.625
+            try:
+                final.finish()
+            except HarnessError as exc:
+                assert exc.code == "ROLLBACK_FAILED"
+            else:
+                raise AssertionError("late pixel corruption was accepted")
+            assert tx.status("late")["restoration"] == "failed"
+            print("LATE_PIXEL_CHANGE_REJECTED", saved, dirty, flush=True)
     finally:
         if autosave.is_file() and autosave.read_bytes() == b"existing user autosave":
             autosave.unlink()
+
+
+def finish_rollback(pending, tx, mode):
+    for step in range(2):
+        if not isinstance(pending, NextTick):
+            return
+        assert tx.status(mode)["state"] == "restoring"
+        yield
+        if step == 0:
+            bpy.data.images["Pixels"].buffers_free()
+        pending = pending.finish()
+    assert not isinstance(pending, NextTick)
 
 
 def check_missing_link(root):

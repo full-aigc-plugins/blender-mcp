@@ -260,6 +260,8 @@ class HarnessSession:
         def finish():
             try:
                 result = pending.finish()
+                if isinstance(result, NextTick):
+                    return self._defer_rollback(request, payload, result)
                 self._sync_rolled_back_revision(payload)
                 response = self._transaction_response(request, result)
             except Exception as exc:

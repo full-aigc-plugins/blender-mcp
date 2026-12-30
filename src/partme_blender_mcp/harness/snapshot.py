@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .errors import HarnessError
+from .generated_images import capture_images, restore_images, verify_images
 from .identity import capture_references, restore_references, stored_object_id
 from .main_thread import NextTick
 
@@ -101,8 +102,12 @@ class BlenderCheckpointStore:
     def capture(self) -> dict:
         bpy = self.bpy
         bindings = capture_references(bpy.data.objects, self.object_references) if self.object_references else {}
+        images = capture_images(bpy.data)
         if "save_auto_save" not in dir(bpy.ops.wm):
-            return {**self._capture_undo(), "bindings": bindings}
+            snapshot = self._capture_undo()
+            if not verify_images(bpy.data, images):
+                raise HarnessError("CHECKPOINT_FAILED", "undo checkpoint changed generated images")
+            return {**snapshot, "bindings": bindings, "images": images}
         signature = self.signature()
         path = self.checkpoint_dir / ("checkpoint-" + secrets.token_hex(12) + ".blend")
         try:
@@ -141,12 +146,12 @@ class BlenderCheckpointStore:
                 self._save_recovery_file(path)
             finally:
                 self._clear_temporary_users(protected, reference)
-            if self.signature() != signature:
+            if self.signature() != signature or not verify_images(bpy.data, images):
                 raise HarnessError("CHECKPOINT_FAILED", "capturing the checkpoint changed the project")
             return {"path": str(path), "signature": signature, "sha256": self._digest(path),
                     "filepath": bpy.data.filepath, "dirty": bpy.data.is_dirty,
                     "temporary": temporary, "reference": reference,
-                    "empty_libraries": empty_libraries, "bindings": bindings}
+                    "empty_libraries": empty_libraries, "bindings": bindings, "images": images}
         except BaseException:
             path.unlink(missing_ok=True)
             raise
@@ -224,6 +229,14 @@ class BlenderCheckpointStore:
             with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
                 if bpy.ops.ed.undo_push(message="PartMe restored edits") != {"FINISHED"}:
                     return False
+        return self._restore_images(snapshot)
+
+    def _restore_images(self, snapshot):
+        if not restore_images(self.bpy.data, snapshot["images"]):
+            return False
+        if snapshot["images"] and self.wait_for_notifications:
+            # 给 Blender 一轮处理图像更新的时间，之后的核验只读，不再尝试修复。
+            return NextTick(lambda: self._verify_restoration(snapshot))
         return self._verify_restoration(snapshot)
 
     def _verify_restoration(self, snapshot):
@@ -233,6 +246,8 @@ class BlenderCheckpointStore:
             library = self.bpy.data.libraries[name]
             if library.users_id or self._library_properties(library) != properties:
                 return False
+        if not verify_images(self.bpy.data, snapshot["images"]):
+            return False
         bindings = snapshot.get("bindings", {})
         if not bindings and not self.object_references:
             return True
@@ -245,7 +260,7 @@ class BlenderCheckpointStore:
                 return False
             if bpy.ops.ed.undo_push(message="PartMe rollback") != {"FINISHED"}:
                 return False
-            return bpy.ops.ed.undo() == {"FINISHED"} and self._verify_restoration(snapshot)
+            return bpy.ops.ed.undo() == {"FINISHED"} and self._restore_images(snapshot)
 
         path = Path(snapshot["path"])
         if (path.parent != self.checkpoint_dir or path.is_symlink() or not path.is_file()
@@ -266,7 +281,7 @@ class BlenderCheckpointStore:
             self._restore_empty_libraries(snapshot["empty_libraries"])
         if self.wait_for_notifications:
             return NextTick(lambda: self._verify_after_load(snapshot))
-        return self._verify_restoration(snapshot)
+        return self._restore_images(snapshot)
 
     @staticmethod
     def _vector(value):

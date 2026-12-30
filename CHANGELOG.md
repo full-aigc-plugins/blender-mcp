@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.7] - 2026-12-30
+
+### Fixed
+
+- Restore generated image pixels across project rollback, including alpha and floating-point channels. Verify the restored buffers independently before confirming restoration or rewinding the scene revision.
+
 ## [0.7.0-rc.6] - 2026-12-30
 
 ### Fixed
@@ -291,7 +297,8 @@ All notable changes to this project are documented here. The format follows
 - Cross-client guides (Codex, Claude Desktop, Claude Code, MiniMax Design, Cursor, generic
   MCP, macOS, Windows) with a documentation contract test.
 
-[Unreleased]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.6...HEAD
+[Unreleased]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.7...HEAD
+[0.7.0-rc.7]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.6...v0.7.0-rc.7
 [0.7.0-rc.6]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.5...v0.7.0-rc.6
 [0.7.0-rc.1]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.6.1...v0.7.0-rc.1
 [0.6.1]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.6.0...v0.6.1

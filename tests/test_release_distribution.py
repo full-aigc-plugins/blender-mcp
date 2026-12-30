@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.0-rc.6"
+VERSION = "0.7.0-rc.7"
 
 
 class RepositoryStructureTests(unittest.TestCase):
@@ -193,6 +193,7 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertIn("partme_blender_mcp/harness/scene_screenshot.py", archive_names)
                 self.assertIn("partme_blender_mcp/harness/visual_loop.py", archive_names)
                 self.assertIn("partme_blender_mcp/harness/image_artifact.py", archive_names)
+                self.assertIn("partme_blender_mcp/harness/generated_images.py", archive_names)
                 self.assertIn(
                     "partme_blender_mcp/_vendor/tencentcloud/ai3d/v20250513/ai3d_client.py",
                     archive_names,
@@ -209,6 +210,7 @@ class ReleasePackageTests(unittest.TestCase):
             with zipfile.ZipFile(output / f"partme-blender-mcp-runtime-{VERSION}.zip") as archive:
                 self.assertIn("pyproject.toml", archive.namelist())
                 self.assertIn("src/partme_blender_mcp/__main__.py", archive.namelist())
+                self.assertIn("src/partme_blender_mcp/harness/generated_images.py", archive.namelist())
 
     def test_platform_bundles_are_self_describing_python_projects(self):
         with tempfile.TemporaryDirectory() as directory:
