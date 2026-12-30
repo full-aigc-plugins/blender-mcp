@@ -71,7 +71,7 @@ execution, snapshots, rollback, manual takeover, and verified exports.
 |:---|:---|
 | Product | PartMe Blender MCP |
 | MCP server ID | `partme_blender` |
-| Version | `0.7.0-rc.5` release candidate |
+| Version | `0.7.0-rc.6` release candidate |
 | MCP protocol | `2025-06-18` |
 | Harness compatibility | `codex-blender/v1` |
 | Blender | 4.2–5.2, only as verified per matrix |
@@ -113,8 +113,8 @@ Download Blender from the [official website](https://www.blender.org/download/) 
 Build the candidate with `python scripts/package_release.py --output dist`. Published builds are available on [Releases](https://github.com/full-aigc-plugins/blender-mcp/releases).
 
 ```text
-partme-blender-mcp-addon-0.7.0-rc.5.zip
-partme-blender-mcp-runtime-0.7.0-rc.5.zip
+partme-blender-mcp-addon-0.7.0-rc.6.zip
+partme-blender-mcp-runtime-0.7.0-rc.6.zip
 SHA256SUMS.txt
 ```
 
@@ -127,7 +127,7 @@ For the simplest path, download the platform bundle, extract it, and run
 The platform bundles are also valid Python projects, so an accidental pip install now works.
 
 ```bash
-python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.5.zip
+python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.6.zip
 python -m partme_blender_mcp --help
 ```
 
@@ -135,7 +135,7 @@ python -m partme_blender_mcp --help
 
 1. Blender → **Edit → Preferences → Add-ons**.
 2. Top-right menu → **Install from Disk…**.
-3. Select `partme-blender-mcp-addon-0.7.0-rc.5.zip` without extracting it.
+3. Select `partme-blender-mcp-addon-0.7.0-rc.6.zip` without extracting it.
 4. Enable **PartMe Blender MCP**.
 5. Return to 3D View, press `N`, open **PartMe MCP**.
 6. Choose approved directories and click **Start MCP Server**.
@@ -209,6 +209,8 @@ Only proceed to mutations after both read-only checks succeed. Mutations use tra
 
 ## Security and recovery
 
+After a confirmed rollback, a temporary `objectId` obtained before the transaction is valid again in the same session. Read-only inspection leaves object properties untouched. Empty Library entries left by appended assets retain their names and paths, even when the source file is no longer present.
+
 Rollback restores the in-memory project, including unused local materials and edits made before the transaction. It preserves the original save target or an untitled file. Blender uses its recovery format when available and native undo on older hosts. If the project state cannot be verified, `ROLLBACK_FAILED` leaves the revision unchanged. Inspect the scene again before editing. External exports and application undo history are outside the checkpoint.
 
 - Descriptors reject symlinks and broad permissions; tokens never enter MCP results.
@@ -278,7 +280,7 @@ installs as one package from either archive. See [CONTRIBUTING.md](CONTRIBUTING.
 
 ## Compatibility and migration
 
-`0.7.0-rc.5` is the current release candidate. The Harness keeps `codex-blender/v1` temporarily for differential migration from `codex-blender-plugin`; all public identity, MCP server ID, and Add-on surfaces use PartMe. Untested clients remain `DOCUMENTED_NOT_RUN`.
+`0.7.0-rc.6` is the current release candidate. The Harness keeps `codex-blender/v1` temporarily for differential migration from `codex-blender-plugin`; all public identity, MCP server ID, and Add-on surfaces use PartMe. Untested clients remain `DOCUMENTED_NOT_RUN`.
 
 ## Deep documentation
 

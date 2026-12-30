@@ -9,7 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from partme_blender_mcp.harness.errors import HarnessError
 from partme_blender_mcp.harness.execution_policy import ExecutionPolicy
-from partme_blender_mcp.harness.identity import OBJECT_ID_KEY, ObjectResolver
+from partme_blender_mcp.harness.identity import (
+    OBJECT_ID_KEY, ObjectResolver, capture_references, object_references, restore_references,
+)
 from partme_blender_mcp.harness.mcp_adapter import build_tool_catalog
 from partme_blender_mcp.harness.session import HarnessSession, QUERY_COMMANDS, READ_ONLY_COMMANDS
 from partme_blender_mcp.harness.transaction import TransactionManager
@@ -22,6 +24,7 @@ class Objects(list):
 
 class Mesh(dict):
     type = "MESH"
+    library = None
 
     def __init__(self, name, uid):
         super().__init__()
@@ -94,6 +97,40 @@ class ReadToolTransactions(unittest.TestCase):
         with self.assertRaises(HarnessError):
             ObjectResolver(self.bpy).resolve({"objectId": key})
         self.assertNotIn(OBJECT_ID_KEY, self.objects[0])
+
+    def test_rollback_rebinds_only_preexisting_references_in_the_right_library(self):
+        refs = {}
+        linked = Mesh("Cube", 2)
+        linked.library = SimpleNamespace(filepath="//external.blend")
+        self.objects.append(linked)
+        resolver = ObjectResolver(self.bpy)
+        with object_references(refs, inspecting=True):
+            local_id, linked_id = (resolver.ensure_id(o) for o in self.objects)
+            saved = capture_references(self.objects, refs)
+            transient = resolver.ensure_id(Mesh("Discard", 3))
+            restored = Mesh("Cube", 4)
+            restored.library = linked.library
+            self.objects[:] = [restored, Mesh("Cube", 3)]
+            self.assertTrue(restore_references(self.objects, saved, refs))
+            self.assertIs(resolver.resolve({"objectId": local_id}), self.objects[1])
+            self.assertIs(resolver.resolve({"objectId": linked_id}), restored)
+            with self.assertRaises(HarnessError):
+                resolver.resolve({"objectId": transient})
+            self.assertFalse(any(OBJECT_ID_KEY in o for o in self.objects))
+
+    def test_reference_rebinding_rejects_ambiguous_or_changed_owners_atomically(self):
+        refs = {}
+        with object_references(refs, inspecting=True):
+            key = ObjectResolver(self.bpy).ensure_id(self.objects[0])
+        saved = capture_references(self.objects, refs)
+        other = Mesh("Other", 5)
+        other[OBJECT_ID_KEY] = key
+        changed = Mesh("Cube", 6)
+        changed[OBJECT_ID_KEY] = "obj_replaced"
+        before = refs.copy()
+        for candidates in ([], [changed], [Mesh("Cube", 4), Mesh("Cube", 7)], [Mesh("Cube", 4), other]):
+            self.assertFalse(restore_references(candidates, saved, refs))
+            self.assertEqual(refs, before)
 
     def test_duplicate_persistent_ids_are_not_rewritten_by_inspection(self):
         key = "obj_" + "1" * 32

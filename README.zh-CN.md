@@ -70,7 +70,7 @@ PartMe Blender MCP 把 MCP 官方 SDK 的 `stdio`、Streamable HTTP 和兼容性
 |:---|:---|
 | 产品 | PartMe Blender MCP |
 | MCP Server ID | `partme_blender` |
-| 当前版本 | `0.7.0-rc.5` 候选版 |
+| 当前版本 | `0.7.0-rc.6` 候选版 |
 | MCP 协议 | `2025-06-18` |
 | Harness 兼容协议 | `codex-blender/v1` |
 | Blender | 4.2–5.2，按真实验证矩阵声明 |
@@ -112,8 +112,8 @@ PartMe Blender MCP 把 MCP 官方 SDK 的 `stdio`、Streamable HTTP 和兼容性
 执行 `python scripts/package_release.py --output dist` 构建本地候选包。已发布版本可从 [Releases](https://github.com/full-aigc-plugins/blender-mcp/releases) 下载。
 
 ```text
-partme-blender-mcp-addon-0.7.0-rc.5.zip
-partme-blender-mcp-runtime-0.7.0-rc.5.zip
+partme-blender-mcp-addon-0.7.0-rc.6.zip
+partme-blender-mcp-runtime-0.7.0-rc.6.zip
 SHA256SUMS.txt
 ```
 
@@ -129,7 +129,7 @@ SHA256SUMS.txt
 也可以直接用 pip 安装 Runtime 或平台包：
 
 ```bash
-python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.5.zip
+python -m pip install ./partme-blender-mcp-runtime-0.7.0-rc.6.zip
 python -m partme_blender_mcp --help
 ```
 
@@ -137,7 +137,7 @@ python -m partme_blender_mcp --help
 
 1. Blender → **Edit → Preferences → Add-ons**。
 2. 右上角菜单 → **从磁盘安装…**。
-3. 选择 `partme-blender-mcp-addon-0.7.0-rc.5.zip`，不要解压。
+3. 选择 `partme-blender-mcp-addon-0.7.0-rc.6.zip`，不要解压。
 4. 启用 **PartMe Blender MCP**。
 5. 回到 3D View，按 `N`，打开 **PartMe MCP**。
 6. 选择授权目录，点击 **Start MCP Server**。
@@ -213,6 +213,8 @@ python -m partme_blender_mcp serve-remote streamable-http \
 
 ## 安全、事务与恢复
 
+回滚确认后，可以在同一会话继续使用事务前只读查询获得的临时 `objectId`，无需按名称重新查询。只读查询不写入对象属性。追加素材后留下的空 Library 会恢复原名称和路径，即使追加源已经移走也不需要重新导入。
+
 回滚按事务开始时的内存工程恢复，保留未引用的本地材质、已有编辑和原保存路径，未命名工程仍未命名。优先使用 Blender 恢复文件，旧版宿主使用原生撤销。恢复后如果文件身份、修改标记或关键工程状态不一致，返回 `ROLLBACK_FAILED` 并保留当前版本号，继续写入前须重新检查场景。外部导出文件和应用撤销历史不在恢复范围内。
 
 - 描述符拒绝符号链接和宽松权限；token 不进入 MCP 回执。
@@ -260,7 +262,7 @@ blender-mcp/
 
 ## 兼容与迁移
 
-`0.7.0-rc.5` 是当前候选版本。Harness 暂时保留 `codex-blender/v1`，使现有 `codex-blender-plugin` 能进行差分迁移；新公共身份、MCP Server ID 和 Add-on 均使用 PartMe。未经验证的客户端保持 `DOCUMENTED_NOT_RUN`。
+`0.7.0-rc.6` 是当前候选版本。Harness 暂时保留 `codex-blender/v1`，使现有 `codex-blender-plugin` 能进行差分迁移；新公共身份、MCP Server ID 和 Add-on 均使用 PartMe。未经验证的客户端保持 `DOCUMENTED_NOT_RUN`。
 
 ## 深入文档
 

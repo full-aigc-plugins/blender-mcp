@@ -7,9 +7,11 @@ import json
 import os
 import secrets
 import shutil
+import tempfile
 from pathlib import Path
 
 from .errors import HarnessError
+from .identity import capture_references, restore_references, stored_object_id
 from .main_thread import NextTick
 
 
@@ -17,6 +19,7 @@ class BlenderCheckpointStore:
     def __init__(self, bpy_module, checkpoint_dir: Path, *, wait_for_notifications=False):
         self.bpy = bpy_module
         self.wait_for_notifications = wait_for_notifications
+        self.object_references = {}
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
@@ -32,8 +35,10 @@ class BlenderCheckpointStore:
     def signature(self) -> str:
         data = self.bpy.data
         context = self.bpy.context
+        # 链接读取失败时 Blender 可能保留同名、同路径的占位数据块。
         blocks = sorted(
-            (kind, item.name, item.library.filepath if item.library else "", item.use_fake_user)
+            (kind, item.name, item.library.filepath if item.library else "", item.use_fake_user,
+             getattr(item, "is_missing", False))
             for kind, item in self._blocks()
         )
         materials = sorted(
@@ -44,7 +49,8 @@ class BlenderCheckpointStore:
         objects = sorted(
             (o.name_full, o.type, self._vector(o.location), self._vector(o.rotation_euler),
              self._vector(o.scale), getattr(o.data, "name_full", None),
-             [getattr(slot.material, "name_full", None) for slot in o.material_slots])
+             [getattr(slot.material, "name_full", None) for slot in o.material_slots],
+             stored_object_id(o))
             for o in data.objects
         )
         scenes = sorted(
@@ -55,6 +61,7 @@ class BlenderCheckpointStore:
         return json.dumps({
             "filepath": data.filepath, "saved": data.is_saved, "dirty": data.is_dirty,
             "blocks": blocks, "materials": materials, "objects": objects, "scenes": scenes,
+            "libraries": sorted((lib.name, lib.filepath) for lib in data.libraries),
             "scene": context.scene.name_full, "layer": context.view_layer.name, "mode": context.mode,
             "active": getattr(context.view_layer.objects.active, "name_full", None),
             "selection": sorted(o.name_full for o in context.view_layer.objects if o.select_get()),
@@ -93,14 +100,21 @@ class BlenderCheckpointStore:
 
     def capture(self) -> dict:
         bpy = self.bpy
+        bindings = capture_references(bpy.data.objects, self.object_references) if self.object_references else {}
         if "save_auto_save" not in dir(bpy.ops.wm):
-            return self._capture_undo()
+            return {**self._capture_undo(), "bindings": bindings}
         signature = self.signature()
         path = self.checkpoint_dir / ("checkpoint-" + secrets.token_hex(12) + ".blend")
         try:
             # 先收集，避免处理期间 ID 用户数变化。已有伪用户、链接库及运行时数据不改动。
-            temporary, linked = [], []
+            temporary, linked, empty_libraries = [], [], []
             for kind, block in self._blocks():
+                if kind == "libraries":
+                    # 追加资源会留下没有链接 ID 的库，用户计数和伪用户均不能让它随文件保存。
+                    if not (block.users_id or block.parent or block.packed_file or block.is_missing):
+                        properties = self._library_properties(block)
+                        empty_libraries.append((block.name, block.filepath, block.use_fake_user, properties))
+                    continue
                 if block.users or block.use_fake_user:
                     continue
                 if block.library:
@@ -131,10 +145,51 @@ class BlenderCheckpointStore:
                 raise HarnessError("CHECKPOINT_FAILED", "capturing the checkpoint changed the project")
             return {"path": str(path), "signature": signature, "sha256": self._digest(path),
                     "filepath": bpy.data.filepath, "dirty": bpy.data.is_dirty,
-                    "temporary": temporary, "reference": reference}
+                    "temporary": temporary, "reference": reference,
+                    "empty_libraries": empty_libraries, "bindings": bindings}
         except BaseException:
             path.unlink(missing_ok=True)
             raise
+
+    @staticmethod
+    def _library_properties(library):
+        # IDProperty 的数组和组不能在读档后继续引用原来的内存。
+        values = {}
+        for key, value in library.items():
+            if hasattr(value, "to_dict"):
+                value = value.to_dict()
+            elif hasattr(value, "to_list"):
+                value = value.to_list()
+            values[key] = value
+        return values
+
+    def _restore_empty_libraries(self, records):
+        data = self.bpy.data
+        missing = [record for record in records if record[0] not in data.libraries]
+        if not missing:
+            return
+        # Blender 没有 libraries.new()。只链接本次生成的空网格，绝不加载记录指向的外部文件。
+        with tempfile.TemporaryDirectory(dir=self.checkpoint_dir) as folder:
+            source = str(Path(folder) / "empty.blend")
+            mesh = data.meshes.new("PartMe-" + secrets.token_hex(12))
+            try:
+                marker = mesh.name
+                data.libraries.write(source, {mesh})
+            finally:
+                data.meshes.remove(mesh)
+            for name, filepath, fake_user, properties in missing:
+                with data.libraries.load(source, link=True) as (_, imported):
+                    imported.meshes = [marker]
+                linked = imported.meshes[0]
+                if linked is None:
+                    raise HarnessError("ROLLBACK_FAILED", "could not recreate an empty library")
+                library = linked.library
+                data.meshes.remove(linked)
+                library.filepath = filepath
+                library.name = name
+                library.use_fake_user = fake_user
+                for key, value in properties.items():
+                    library[key] = value
 
     def _clear_temporary_users(self, temporary, reference):
         # 一项清理失败时仍应尽量归还其他数据块的原状态。
@@ -169,7 +224,19 @@ class BlenderCheckpointStore:
             with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
                 if bpy.ops.ed.undo_push(message="PartMe restored edits") != {"FINISHED"}:
                     return False
-        return self.signature() == snapshot["signature"]
+        return self._verify_restoration(snapshot)
+
+    def _verify_restoration(self, snapshot):
+        if self.signature() != snapshot["signature"]:
+            return False
+        for name, _, _, properties in snapshot.get("empty_libraries", ()):
+            library = self.bpy.data.libraries[name]
+            if library.users_id or self._library_properties(library) != properties:
+                return False
+        bindings = snapshot.get("bindings", {})
+        if not bindings and not self.object_references:
+            return True
+        return restore_references(self.bpy.data.objects, bindings, self.object_references)
 
     def restore(self, snapshot: dict) -> bool | NextTick:
         bpy = self.bpy
@@ -178,7 +245,7 @@ class BlenderCheckpointStore:
                 return False
             if bpy.ops.ed.undo_push(message="PartMe rollback") != {"FINISHED"}:
                 return False
-            return bpy.ops.ed.undo() == {"FINISHED"} and self.signature() == snapshot["signature"]
+            return bpy.ops.ed.undo() == {"FINISHED"} and self._verify_restoration(snapshot)
 
         path = Path(snapshot["path"])
         if (path.parent != self.checkpoint_dir or path.is_symlink() or not path.is_file()
@@ -195,9 +262,11 @@ class BlenderCheckpointStore:
         if result != {"FINISHED"}:
             return False
         self._clear_temporary_users(snapshot["temporary"], snapshot.get("reference"))
+        if snapshot.get("empty_libraries"):
+            self._restore_empty_libraries(snapshot["empty_libraries"])
         if self.wait_for_notifications:
             return NextTick(lambda: self._verify_after_load(snapshot))
-        return self.signature() == snapshot["signature"]
+        return self._verify_restoration(snapshot)
 
     @staticmethod
     def _vector(value):

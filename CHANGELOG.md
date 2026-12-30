@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.6] - 2026-12-30
+
+### Fixed
+
+- Restore empty Library entries left by appended assets without reopening the source files. Verify paths and linked data before confirming rollback.
+- Reject rollback when Blender substitutes missing placeholders for linked data.
+- Keep pre-transaction temporary object IDs usable after manual and automatic rollback in the same session, without adding object properties during inspection.
+
 ## [0.7.0-rc.5] - 2026-12-30
 
 ### Fixed
@@ -283,7 +291,8 @@ All notable changes to this project are documented here. The format follows
 - Cross-client guides (Codex, Claude Desktop, Claude Code, MiniMax Design, Cursor, generic
   MCP, macOS, Windows) with a documentation contract test.
 
-[Unreleased]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.1...HEAD
+[Unreleased]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.6...HEAD
+[0.7.0-rc.6]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.7.0-rc.5...v0.7.0-rc.6
 [0.7.0-rc.1]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.6.1...v0.7.0-rc.1
 [0.6.1]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/full-aigc-plugins/blender-mcp/compare/v0.5.3...v0.6.0

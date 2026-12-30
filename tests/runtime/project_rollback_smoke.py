@@ -14,6 +14,7 @@ from pathlib import Path
 import bpy
 
 sys.path.insert(0, sys.argv[sys.argv.index("--") + 1])
+from partme_blender_mcp.harness.identity import OBJECT_ID_KEY, ObjectResolver, object_references
 from partme_blender_mcp.harness.main_thread import NextTick
 from partme_blender_mcp.harness.snapshot import BlenderCheckpointStore
 from partme_blender_mcp.harness.transaction import TransactionManager
@@ -35,6 +36,9 @@ def inspect():
         "active": (bpy.context.view_layer.objects.active.name,
                    sorted(o.name for o in bpy.context.view_layer.objects if o.select_get())),
         "objects": [(o.name, list(o.location), o.get("tag")) for o in data.objects],
+        "ids": sorted((o.name_full, o.get(OBJECT_ID_KEY)) for o in data.objects),
+        "libraries": sorted((lib.name, lib.filepath, lib.use_fake_user, lib.users, lib.get("origin"),
+                             sorted(item.name_full for item in lib.users_id)) for lib in data.libraries),
         "mesh": [list(v.co) for v in data.meshes["Cube"].vertices],
         "slots": [m.name for m in data.meshes["Cube"].materials],
         "materials": sorted((m.name, m.users, m.use_fake_user, m.library.filepath if m.library else "")
@@ -79,6 +83,22 @@ def check(root, saved, dirty):
     with data.libraries.load(str(library), relative=saved, link=True) as (_, imported):
         imported.materials = ["Unused", "Shared"]
     data.meshes["Cube"].materials.append(imported.materials[1])
+    # 同时保留实际链接和已本地化的追加资源。回滚不能再依赖追加源。
+    for i in range(2):
+        source = root / f"追加 {i}.blend"
+        mesh = data.meshes.new(f"Imported {i}")
+        name = mesh.name
+        data.libraries.write(str(source), {mesh})
+        data.meshes.remove(mesh)
+        with data.libraries.load(str(source), link=False, relative=saved) as (_, appended):
+            appended.meshes = [name]
+        assert appended.meshes[0].library is None
+        lib = data.libraries[source.name]
+        assert not lib.users_id
+        lib.name = f"Empty {i}"
+        lib.use_fake_user = bool(i)
+        lib["origin"] = f"append-{i}"
+        source.unlink()
     mat = data.materials.new("Unused")
     mat["tag"] = "pre-existing"
     if not mat.node_tree:
@@ -99,6 +119,12 @@ def check(root, saved, dirty):
     before = inspect()
     assert before["identity"] == (str(path) if saved else "", saved, dirty)
     checkpoints = BlenderCheckpointStore(bpy, root / "checkpoints", wait_for_notifications=not bpy.app.background)
+    references = {}
+    checkpoints.object_references = references
+    resolver = ObjectResolver(bpy)
+    with object_references(references, inspecting=True):
+        prior_id = resolver.ensure_id(cube)
+    assert OBJECT_ID_KEY not in cube
     tx = TransactionManager(capture=checkpoints.capture, restore=checkpoints.restore)
     try:
         tx.begin("first", scene_revision=0)
@@ -112,6 +138,8 @@ def check(root, saved, dirty):
             assert inspect() == expected
 
             def edit(mode=mode):
+                with object_references(references, inspecting=False):
+                    assert resolver.resolve({"objectId": prior_id}).name == "Cube"
                 data.objects["Cube"]["tag"] = "revert me"
                 with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
                     bpy.ops.ed.undo_push(message="intervening edit")
@@ -122,6 +150,8 @@ def check(root, saved, dirty):
                 data.scenes["Other"].frame_set(3)
                 data.images["Pixels"].pixels[0] = 0.95
                 data.texts["Note"].clear()
+                data.objects.remove(data.objects["Cube"], do_unlink=True)
+                data.objects.new("Cube", None)
                 bpy.context.scene.frame_set(30)
                 if mode == "automatic":
                     raise ValueError("revert")
@@ -150,10 +180,41 @@ def check(root, saved, dirty):
             print("ROLLBACK", saved, dirty, mode, tx.status(mode)["restoration"], "differences", changed, flush=True)
             assert not changed, {k: (expected[k], now[k]) for k in changed}
             assert tx.status(mode)["restoration"] == "confirmed"
+            with object_references(references, inspecting=True):
+                restored = resolver.resolve({"objectId": prior_id})
+                assert restored == data.objects["Cube"] and OBJECT_ID_KEY not in restored
+                assert resolver.ensure_id(restored) == prior_id
+            assert not list((root / "checkpoints").glob("*/**/*.blend"))
             assert all(digest(p) == value for p, value in files.items())
     finally:
         if autosave.is_file() and autosave.read_bytes() == b"existing user autosave":
             autosave.unlink()
+
+
+def check_missing_link(root):
+    # 链接丢失时 Blender 可以留下名称、路径未变的空网格，不能确认恢复。
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    yield
+    data = bpy.data
+    source = root / "linked.blend"
+    mesh = data.meshes.new("LinkedMesh")
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    data.libraries.write(str(source), {mesh})
+    data.meshes.remove(mesh)
+    with data.libraries.load(str(source), link=True) as (_, imported):
+        imported.meshes = ["LinkedMesh"]
+    data.objects["Cube"].data = imported.meshes[0]
+    assert len(imported.meshes[0].vertices) == 3 and not imported.meshes[0].is_missing
+    store = BlenderCheckpointStore(bpy, root / "checkpoints", wait_for_notifications=not bpy.app.background)
+    snapshot = store.capture()
+    source.unlink()
+    result = store.restore(snapshot)
+    if isinstance(result, NextTick):
+        yield
+        result = result.finish()
+    assert bpy.data.objects["Cube"].data.is_missing
+    assert result is False, "confirmed a missing linked mesh"
+    print("MISSING_LINK_REJECTED", flush=True)
 
 
 def cases():
@@ -161,6 +222,8 @@ def cases():
         for modified in (False, True):
             with tempfile.TemporaryDirectory() as folder:
                 yield from check(Path(folder), named, modified)
+    with tempfile.TemporaryDirectory() as folder:
+        yield from check_missing_link(Path(folder))
     print("PROJECT_ROLLBACK_OK", flush=True)
 
 

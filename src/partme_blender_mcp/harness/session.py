@@ -113,7 +113,7 @@ class HarnessSession:
     ):
         self.session_id = session_id
         self.scene_revision = 0
-        self._object_references = {}
+        self.object_references = {}
         self.dispatch = dispatch
         self.authorization = authorization or AuthorizationManager()
         self.transactions = transactions
@@ -218,7 +218,7 @@ class HarnessSession:
                         "MILESTONE_NOT_APPROVED",
                         "export snapshot is not committed at the current scene revision",
                     )
-            with object_references(self._object_references, inspecting=request.command in QUERY_COMMANDS):
+            with object_references(self.object_references, inspecting=request.command in QUERY_COMMANDS):
                 if mutation and self.transactions is not None:
                     result = self.transactions.execute(
                         request.transaction_id,
@@ -306,6 +306,7 @@ class HarnessSession:
         if transaction_status["state"] == "rollback_failed":
             # 当前内存可能只恢复了部分数据，旧快照、写事务与一次性授权都不能沿用。
             self.needs_inspection = True
+            self.object_references.clear()
             self._invalid_transactions.update(self._active_transactions)
             self._active_transactions.clear()
             self._approved_snapshots.clear()

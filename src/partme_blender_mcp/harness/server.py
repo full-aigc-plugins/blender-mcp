@@ -156,6 +156,8 @@ def start_harness(
         transactions=transactions,
         execution_policy=execution_policy,
     )
+    # 事务和只读工具共享当前会话的临时 ID，恢复在主线程的核验步骤完成。
+    checkpoint_store.object_references = session.object_references
     executor = MainThreadExecutor()
     session.on_pause = lambda: executor.cancel_pending("SESSION_PAUSED")
     holder = {}

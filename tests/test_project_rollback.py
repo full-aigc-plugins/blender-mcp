@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -20,6 +20,41 @@ from partme_blender_mcp.harness.transaction import TransactionManager
 
 
 class ProjectRollbackTests(unittest.TestCase):
+    def test_empty_library_does_not_mask_changed_path_or_missing_linked_data(self):
+        with tempfile.TemporaryDirectory() as root:
+            library = SimpleNamespace(name="Source", filepath="//source.blend", library=None, use_fake_user=False)
+            linked = SimpleNamespace(name="Mesh", library=library, use_fake_user=False)
+            data = SimpleNamespace(libraries=[library], materials=[], objects=[], scenes=[], filepath="",
+                                   is_saved=False, is_dirty=False)
+            layer = SimpleNamespace(name="ViewLayer", objects=MagicMock(active=None))
+            context = SimpleNamespace(scene=SimpleNamespace(name_full="Scene"), view_layer=layer, mode="OBJECT")
+            store = BlenderCheckpointStore(SimpleNamespace(data=data, context=context), Path(root))
+            blocks = [("libraries", library), ("meshes", linked)]
+            store._blocks = lambda: blocks
+            record = {"signature": store.signature()}
+            linked.is_missing = True
+            self.assertFalse(store._verify_restoration(record))
+            linked.is_missing = False
+            blocks.pop()
+            self.assertFalse(store._verify_restoration(record))
+            empty = {"signature": store.signature()}
+            library.filepath = "//other.blend"
+            self.assertFalse(store._verify_restoration(empty))
+
+    def test_library_write_failure_cleans_up_before_reporting_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            mesh = Mock()
+            mesh.name = "Marker"
+            data = SimpleNamespace(libraries=MagicMock(), meshes=Mock())
+            data.meshes.new.return_value = mesh
+            data.libraries.write.side_effect = OSError("full")
+            store = BlenderCheckpointStore(SimpleNamespace(data=data), Path(root))
+            with self.assertRaises(OSError):
+                store._restore_empty_libraries([("Unused", "//file.blend", False, {})])
+            data.meshes.remove.assert_called_once_with(mesh)
+            data.libraries.load.assert_not_called()
+            self.assertFalse(list(Path(root).iterdir()))
+
     def exercise(self, restore, implicit=False):
         tx = TransactionManager(capture=lambda: {"safe": True}, restore=restore)
 
